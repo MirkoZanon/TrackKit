@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TrackKit</title>
+<link rel="icon" href="/static/icons/icon-180.png" type="image/png">
+<link rel="apple-touch-icon" href="/static/icons/icon-180.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#f3f5f5">
+<meta name="apple-mobile-web-app-title" content="TrackKit">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<!-- ======================================================================= top bar -->
+<header class="topbar">
+  <button class="brand" id="btnHome" title="Home"><img src="/static/icons/icon-180.png" alt="" class="logo"><span>TrackKit</span></button>
+  <button id="folderPill" class="pill hidden" title="Back to the list of this folder"><span>📁</span><b id="folderName"></b></button>
+  <div id="dsNav" class="dsnav hidden">
+    <button class="icon ghost" id="dsPrev" title="Previous dataset">‹</button>
+    <select id="dsSelect" title="Switch dataset"></select>
+    <button class="icon ghost" id="dsNext" title="Next dataset">›</button>
+    <span id="saveState" class="savestate small muted" title="Your work is saved automatically"></span>
+  </div>
+  <div class="spacer"></div>
+  <button id="btnUpdate" class="update hidden" title="A new version of TrackKit is available">⬆ Update</button>
+  <button id="btnHelp" class="ghost" title="Guide (H)">? Guide</button>
+  <button id="btnSettings" class="ghost" title="Settings">⚙ Settings</button>
+</header>
+
+<!-- ======================================================================= home -->
+<section id="home" class="home">
+  <div class="hm">
+    <div class="hm-hero">
+      <h1>TrackKit</h1>
+      <p class="hm-sub">Look at, check, clean and analyse pose-tracking data – on top of your raw videos.
+        Your original files are never changed.</p>
+      <div class="openrow">
+        <div class="openleft">
+          <div class="openbtns">
+            <button id="btnOpenFolder" class="primary big">📁 Open a folder…</button>
+            <button id="btnOpenFile" class="big">📄 One file…</button>
+          </div>
+          <input id="pathInput" type="text" placeholder="…or paste a path, then Enter" spellcheck="false">
+          <div class="recenth small muted">Recent</div>
+          <div id="recentList" class="recent"></div>
+        </div>
+        <div class="openright">
+          <div class="fmtcards">
+            <div class="fmt"><b>DeepLabCut</b><small>.csv / .h5 · single &amp; multi-animal · also Lightning Pose and other tools that write the DLC format</small></div>
+            <div class="fmt"><b>SLEAP</b><small>analysis .h5 (File → Export Analysis HDF5) · .csv export</small></div>
+            <div class="fmt"><b>YOLO pose</b><small>Ultralytics label folders (one .txt per frame, <code>save_txt=True</code>)</small></div>
+            <div class="fmt"><b>Any table</b><small>.csv with columns like <code>nose_x, nose_y, nose_likelihood</code></small></div>
+          </div>
+          <p class="small muted">A folder is searched with its subfolders. Each tracking file is matched with its video by name
+            (e.g. <code>mouse1.mp4</code> ↔ <code>mouse1DLC_resnet50….csv</code>).</p>
+        </div>
+      </div>
+    </div>
+
+    <section id="dsListBox" class="panel dslistbox hidden">
+      <div class="dshead"><h2 id="dsListTitle">Found in this folder</h2><span class="spacer"></span>
+        <input id="dsFilter" type="text" placeholder="Filter…" spellcheck="false">
+        <button id="btnRescan" class="ghost" title="Search the folder again">↻</button></div>
+      <table class="dstable"><thead><tr><th>Recording</th><th>Tracking file</th><th>Format</th><th class="r">Frames</th>
+        <th class="r">Points</th><th>Video</th><th></th></tr></thead><tbody id="dsRows"></tbody></table>
+      <div id="dsExtra" class="small muted"></div>
+    </section>
+
+    <footer class="foot small muted">
+      <span id="footVersion">TrackKit</span> ·
+      <button class="linklike" id="btnHelp2">Guide</button> ·
+      <button class="linklike" id="btnVersion">Check for updates</button> ·
+      <button class="linklike" id="btnQuit">Quit TrackKit</button>
+    </footer>
+  </div>
+</section>
+
+<!-- ======================================================================= workspace -->
+<main id="work" class="work hidden">
+  <!-- left: points -->
+  <aside class="side left panel">
+    <div class="sidehead"><h2>Points</h2><span class="spacer"></span>
+      <button class="linklike small" id="ptAll">all</button><button class="linklike small" id="ptNone">none</button></div>
+    <div id="ptList" class="ptlist"></div>
+    <div class="ptfoot small muted" id="dsFacts"></div>
+  </aside>
+
+  <!-- center: viewer + plots -->
+  <section class="center">
+    <div class="viewer panel" id="viewer">
+      <canvas id="vcanvas"></canvas>
+      <div class="vtools">
+        <div class="seg" id="viewMode" title="What to show">
+          <button data-v="clean" class="on">Cleaned</button><button data-v="raw">Original</button><button data-v="both">Both</button>
+        </div>
+        <button id="btnEdit" title="Correct points by hand: drag a point, Delete to remove it, R to restore it (E)">✎ Correct</button>
+        <button id="btnMeasure" class="hidden" title="Click two points of known distance">📏</button>
+        <span class="zoomctl"><button data-z="-" title="Zoom out (wheel)">−</button><span id="zoomPct">fit</span><button data-z="+" title="Zoom in (wheel) – drag to move">+</button><button data-z="fit" title="Fit (double-click)">⤢</button></span>
+      </div>
+      <div class="vinfo small" id="vinfo"></div>
+      <div class="vhint hidden" id="vhint"></div>
+      <div class="novideo hidden" id="noVideo">No video found for this file – the points are shown on their own.
+        <button class="linklike" id="btnPickVideo">Choose the video…</button></div>
+    </div>
+
+    <div class="transport panel">
+      <button id="btnPlay" class="primary playbtn" title="Play / pause (Space)">▶</button>
+      <select id="speed" title="Playing speed">
+        <option value="0.1">0.1×</option><option value="0.25">0.25×</option><option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option>
+      </select>
+      <button id="bM10" title="10 frames back (Shift+←)">«</button>
+      <button id="bM1" title="1 frame back (←)">‹</button>
+      <span class="ftime"><input id="frameNum" type="number" min="0" value="0" title="Frame (type and Enter)"><small id="frameTime"></small></span>
+      <button id="bP1" title="1 frame forward (→)">›</button>
+      <button id="bP10" title="10 frames forward (Shift+→)">»</button>
+      <span class="sep"></span>
+      <button id="bPrevProb" title="Previous problem ([)">⟨ problem</button>
+      <button id="bNextProb" title="Next problem (])">problem ⟩</button>
+      <span class="spacer"></span>
+      <span class="small muted" id="probHere"></span>
+    </div>
+    <div class="timeline" id="timeline" title="Click or drag to move · red = problems in the original data">
+      <canvas id="tlcanvas"></canvas>
+    </div>
+
+    <div class="plots panel" id="plots">
+      <div class="plothead">
+        <b class="small">Plots</b>
+        <span class="small muted" id="plotWhat"></span>
+        <span class="spacer"></span>
+        <label class="chk small"><input type="checkbox" class="prow" data-row="x" checked> x</label>
+        <label class="chk small"><input type="checkbox" class="prow" data-row="y" checked> y</label>
+        <label class="chk small"><input type="checkbox" class="prow" data-row="p" checked> likelihood</label>
+        <label class="chk small"><input type="checkbox" class="prow" data-row="v"> speed</label>
+        <button class="ghost small" id="plotFit" title="Show all frames (double-click on the plot)">⤢ all</button>
+      </div>
+      <div class="plotarea" id="plotArea"><canvas id="pcanvas"></canvas><canvas id="pcursor"></canvas></div>
+      <div class="plotleg small muted">
+        <span><i class="lg raw"></i>original</span><span><i class="lg clean"></i>cleaned</span>
+        <span><i class="lg rem"></i>removed</span><span><i class="lg int"></i>interpolated</span><span><i class="lg man"></i>corrected</span>
+        <span class="spacer"></span><span>wheel = zoom · drag = move · click = go to frame</span>
+      </div>
+      <div class="plotresize" id="plotResize" title="Drag to resize"></div>
+    </div>
+  </section>
+
+  <!-- right: tabs -->
+  <aside class="side right panel">
+    <nav class="tabs" id="tabs">
+      <button data-tab="check" class="on">① Check</button><button data-tab="clean">② Clean</button>
+      <button data-tab="vars">③ Variables</button><button data-tab="display">Display</button><button data-tab="export">④ Save</button>
+    </nav>
+
+    <!-- ---------------------------------------------------------------- check -->
+    <div class="tab" data-tab="check">
+      <p class="lead">How good is the tracking? Problems are listed below and marked red on the timeline.</p>
+      <div class="ctrls">
+        <label class="lbl">Likelihood threshold <span class="info" data-help="thr">i</span></label>
+        <span class="inline"><input type="range" id="thr" min="0" max="1" step="0.01"><input type="number" id="thrN" min="0" max="1" step="0.01"></span>
+        <label class="lbl">Jump = more than <span class="info" data-help="jump">i</span></label>
+        <span class="inline"><input type="number" id="jumpN" min="0" step="1" placeholder="auto"> <span class="small muted">px / frame</span></span>
+        <label class="lbl">Check</label>
+        <div class="seg small" id="checkWhich"><button data-w="raw" class="on">original data</button><button data-w="clean">cleaned data</button></div>
+      </div>
+      <div id="qualScore" class="qscore"></div>
+      <div class="qtable" id="qTable"></div>
+      <button class="go wide" id="btnSuggest">✨ Suggest a cleaning recipe</button>
+      <p class="small muted">Makes a starting recipe from what was found (you see and can change every step in ② Clean).</p>
+      <div class="evhead"><b class="small">Problems</b><span class="small muted" id="evCount"></span><span class="spacer"></span>
+        <select id="evType" class="small"><option value="">all kinds</option><option value="gap">unsure / missing</option>
+          <option value="jump">jumps</option><option value="length">skeleton length</option></select>
+        <label class="chk small" title="Only problems of the selected point"><input type="checkbox" id="evSel"> selected point</label></div>
+      <div id="evList" class="evlist"></div>
+    </div>
+
+    <!-- ---------------------------------------------------------------- clean -->
+    <div class="tab hidden" data-tab="clean">
+      <p class="lead">The cleaning recipe: steps applied <b>in this order</b> to a copy of the data. Each step says what it changed.
+        <span class="info" data-help="recipe">i</span></p>
+      <div id="steps" class="steps"></div>
+      <div class="addrow">
+        <button id="btnAddStep" class="primary">＋ Add a step</button>
+        <div id="addMenu" class="menu hidden"></div>
+      </div>
+      <div class="card manualcard" id="manualCard">
+        <div class="ch"><b>✎ Hand corrections</b><span class="spacer"></span><span class="small muted" id="manCount"></span></div>
+        <p class="small muted">Turn on <b>✎ Correct</b> above the video: drag a point to where it should be, press
+          <kbd>Delete</kbd> to remove it, <kbd>R</kbd> to give it back its original position. Applied after all steps.</p>
+        <p class="inline"><button id="manUndo" class="small">↶ Undo last</button><button id="manClear" class="small ghost">Clear all</button></p>
+      </div>
+      <div class="card" id="cleanSummary"></div>
+    </div>
+
+    <!-- ---------------------------------------------------------------- variables -->
+    <div class="tab hidden" data-tab="vars">
+      <p class="lead">Compute new measures from the cleaned points: speed, distances, angles, body centre, zones, your own formulas.</p>
+      <div class="card calib">
+        <div class="ch"><b>Units</b><span class="info" data-help="calib">i</span></div>
+        <div class="grid2">
+          <label class="lbl">Frame rate</label>
+          <span class="inline"><input type="number" id="cFps" min="0" step="any" placeholder="from video"> <span class="small muted" id="cFpsNote">fps</span></span>
+          <label class="lbl">Scale</label>
+          <span class="inline"><input type="number" id="cScale" min="0" step="any" placeholder="none"> <span class="small muted">px =</span> 1
+            <select id="cUnit"><option>cm</option><option>mm</option><option>m</option><option>in</option></select></span>
+        </div>
+        <p class="small"><button class="linklike" id="btnMeasure2">📏 Measure on the video</button>
+          <span class="muted">– click both ends of something of known length (e.g. the arena wall).</span></p>
+      </div>
+      <div id="varList" class="varlist"></div>
+      <div class="addrow">
+        <button id="btnAddVar" class="primary">＋ Add a variable</button>
+        <div id="varMenu" class="menu hidden"></div>
+      </div>
+    </div>
+
+    <!-- ---------------------------------------------------------------- display -->
+    <div class="tab hidden" data-tab="display">
+      <div class="card">
+        <div class="ch"><b>Points</b></div>
+        <div class="grid2">
+          <label class="lbl">Size</label><input type="range" id="dSize" min="1" max="14" step="0.5">
+          <label class="lbl">Colour by</label>
+          <select id="dColor"><option value="part">body part</option><option value="ind">animal</option></select>
+          <label class="lbl">Trail</label>
+          <span class="inline"><input type="number" id="dTrail" min="0" max="2000" step="1"> <span class="small muted">frames</span></span>
+          <label class="lbl">Names</label><label class="chk"><input type="checkbox" id="dNames"> show names</label>
+          <label class="lbl">Unsure points</label>
+          <label class="chk"><input type="checkbox" id="dHideLow"> hide below the threshold</label>
+          <label class="lbl">Skeleton</label><label class="chk"><input type="checkbox" id="dSkel"> show</label>
+          <label class="lbl">Zones</label><label class="chk"><input type="checkbox" id="dZones"> show</label>
+        </div>
+      </div>
+      <div class="card">
+        <div class="ch"><b>Video</b></div>
+        <div class="grid2">
+          <label class="lbl">Brightness</label><input type="range" id="vBright" min="-80" max="80" step="5">
+          <label class="lbl">Contrast</label><input type="range" id="vContrast" min="0.4" max="2.5" step="0.05">
+          <label class="lbl">Grey</label><label class="chk"><input type="checkbox" id="vGray"> black &amp; white</label>
+          <label class="lbl">Dim</label><input type="range" id="vDim" min="0" max="0.8" step="0.05">
+        </div>
+        <p class="small"><button class="linklike" id="btnPickVideo2">Use another video…</button> <span class="small muted" id="videoName"></span></p>
+      </div>
+      <div class="card">
+        <div class="ch"><b>Skeleton</b><span class="info" data-help="skeleton">i</span><span class="spacer"></span>
+          <button class="linklike small" id="skDefault">from file</button><button class="linklike small" id="skChain">chain</button>
+          <button class="linklike small" id="skClear">clear</button></div>
+        <div id="skList" class="sklist"></div>
+        <p class="inline"><select id="skA"></select> – <select id="skB"></select><button id="skAdd" class="small">＋ Add</button></p>
+      </div>
+    </div>
+
+    <!-- ---------------------------------------------------------------- export -->
+    <div class="tab hidden" data-tab="export">
+      <p class="lead">Save the cleaned data, the variables and a report of everything that was done.
+        Files go to a <b>trackkit</b> folder next to the data; originals stay untouched.</p>
+      <div class="card">
+        <div class="grid2">
+          <label class="lbl">Cleaned data as</label>
+          <select id="eFormat"><option value="same">same format as the original</option><option value="dlc">DeepLabCut .csv</option>
+            <option value="long">long table (one row per frame and point)</option></select>
+          <label class="lbl">Likelihood <span class="info" data-help="elike">i</span></label>
+          <select id="eLike"><option value="mark">removed → 0, filled / corrected → 1</option><option value="keep">keep the original values</option></select>
+          <label class="lbl">Also</label>
+          <div><label class="chk"><input type="checkbox" id="eLong"> long table (frame, point, x, y, status)</label><br>
+            <label class="chk"><input type="checkbox" id="eVirt"> new points (centroids) in the file</label></div>
+          <label class="lbl">Decimals</label><input type="number" id="eDec" min="0" max="8">
+        </div>
+      </div>
+      <button class="go wide big" id="btnExport">💾 Save this dataset</button>
+      <div id="exportRes" class="exportres"></div>
+      <div class="card">
+        <div class="ch"><b>Same recipe for other files</b><span class="info" data-help="batch">i</span></div>
+        <p class="small muted">Applies this cleaning recipe, skeleton, units and variables to the files you tick (their own hand corrections
+          are kept; identity swaps are not copied) and saves each one.</p>
+        <div id="batchList" class="batchlist"></div>
+        <p class="inline"><button class="linklike small" id="bAll">all</button><button class="linklike small" id="bNone">none</button>
+          <span class="spacer"></span><button id="btnBatch" class="primary">▶ Apply &amp; save</button></p>
+        <div id="batchRes"></div>
+      </div>
+      <div class="card">
+        <div class="ch"><b>Recipe file</b></div>
+        <p class="small muted">Every save also writes <code>…_recipe.json</code>. Load one here to use it on this file.</p>
+        <p class="inline"><button id="btnLoadRecipe" class="small">📂 Load a recipe…</button></p>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<!-- ======================================================================= modals -->
+<div id="helpModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modalbox">
+    <div class="modalhead"><h2>TrackKit guide</h2><button class="ghost" data-close>✕</button></div>
+    <div class="modalbody"><nav id="helpNav" class="helpnav"></nav><div id="helpBody" class="helpbody"></div></div>
+  </div>
+</div>
+
+<div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modalbox small">
+    <div class="modalhead"><h2>⚙ Settings</h2><button class="ghost" data-close>✕</button></div>
+    <div class="modalbody single">
+      <section class="sset">
+        <h3>Use TrackKit as an app</h3>
+        <div class="appicon">
+          <img src="/static/icons/icon-180.png" alt="">
+          <div id="appStatus" class="small">Install TrackKit as a real app: its own icon in the Dock (Mac) or taskbar (Windows),
+            its own window, and your browser never opens with it.</div>
+        </div>
+        <p class="inline" id="appActions">
+          <button id="btnInstallApp" class="primary">⬇ Install TrackKit as an app</button>
+          <span class="small muted" id="installRes"></span>
+        </p>
+        <label class="chk row"><input type="checkbox" id="autostart"> Start TrackKit in the background when I log in</label>
+        <p class="small muted" style="margin:6px 0 0">No Chrome, Edge or Brave?
+          <button class="linklike small" id="btnMakeIcon">Create a simple start icon instead</button> <span id="iconText"></span></p>
+      </section>
+      <section class="sset">
+        <h3>Updates</h3>
+        <p class="small">You have TrackKit <b id="setVersion"></b>. <button class="linklike" id="btnSetCheck">Check for updates</button></p>
+        <label class="chk row"><input type="checkbox" id="s_update_check"> Check for new versions automatically</label>
+        <label class="chk row"><input type="checkbox" id="s_update_auto"> Install them automatically when TrackKit starts</label>
+      </section>
+      <section class="sset">
+        <h3>Video frames</h3>
+        <div class="grid2">
+          <label class="lbl">Max width sent to the window</label>
+          <select id="s_frame_width"><option value="640">640 px (fastest)</option><option value="960">960 px</option>
+            <option value="1280">1280 px</option><option value="1920">1920 px</option><option value="4096">full size</option></select>
+          <label class="lbl">JPEG quality</label><input type="number" id="s_jpeg_quality" min="40" max="98">
+        </div>
+        <p class="small muted">Smaller = smoother playing of big videos. The coordinates are always those of the original video.</p>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div id="installModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modalbox small">
+    <div class="modalhead"><h2>Install TrackKit</h2><button class="ghost" data-close>✕</button></div>
+    <div class="modalbody single"><div id="installBox"></div></div>
+  </div>
+</div>
+
+<div id="updateModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modalbox small">
+    <div class="modalhead"><h2>TrackKit updates</h2><button class="ghost" data-close>✕</button></div>
+    <div class="modalbody single">
+      <table class="kv">
+        <tr><td>Your version</td><td><b id="upCurrent"></b></td></tr>
+        <tr><td>Newest version</td><td><b id="upLatest">–</b> <span id="upWhen" class="small muted"></span></td></tr>
+      </table>
+      <div id="upMsg" class="upmsg"></div>
+      <div id="upNotes" class="upnotes hidden"></div>
+      <div id="upProgress" class="hidden"><div class="bar big"><div id="upBar"></div></div><div id="upStage" class="small muted"></div></div>
+      <p class="inline">
+        <button id="btnUpCheck">↻ Check now</button>
+        <button id="btnUpInstall" class="go hidden">⬆ Install update</button>
+        <button id="btnUpRestart" class="primary hidden">↻ Restart TrackKit</button>
+      </p>
+      <p class="small muted" id="upSource"></p>
+    </div>
+  </div>
+</div>
+
+<div id="pop" class="pop hidden"></div>
+<div id="toast" class="toast hidden"></div>
+<div id="busy" class="busy hidden"><div class="spin"></div><span id="busyText">Loading…</span></div>
+
+<script src="/static/help.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
