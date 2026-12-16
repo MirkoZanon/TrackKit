@@ -287,3 +287,15 @@ button.update { background: #fff4d6; border-color: #f0c040; color: #7a5300; font
 .step .params .inline input[type=number] { width: 70px; flex: none; }
 .var .vtype { white-space: nowrap; flex: none; }
 .var .vh input.vname { min-width: 0; }
+
+/* ---- 0.2: zones, heatmap, jobs */
+input.tiny { width: 58px; }
+.zt { width: 100%; border-collapse: collapse; margin-top: 4px; }
+.zt th, .zt td { padding: 3px 5px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+.zt th:first-child, .zt td:first-child { text-align: left; }
+.zt th { font-weight: 600; color: var(--muted, #6b7378); font-size: 11px; }
+.heatbox { margin-top: 8px; }
+.heatbox img { width: 100%; border-radius: 6px; display: block; cursor: zoom-in; }
+.heatbox img.big { position: fixed; inset: 4vh 4vw; width: 92vw; height: 92vh; object-fit: contain; background: rgba(0,0,0,.85); z-index: 60; cursor: zoom-out; }
+#btnEgo.on { background: var(--accent-soft); }
+.ztwrap { overflow-x: auto; }

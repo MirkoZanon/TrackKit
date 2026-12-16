@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 – more trackers, 3D, Kalman, zones, videos
+- New formats: Anipose and DANNCE (3D), DeepLabCut 3D (z is now used), Facemap, MMPose, idtracker.ai, TRex, NWB (ndx-pose).
+- 3D data: top and side views (x–y, x–z, y–z); checks, cleaning, hand corrections and variables use x, y and z.
+- ② Clean: new **Kalman filter** step (constant-velocity Kalman filter + RTS smoother): smooths, fills short gaps,
+  optionally replaces outliers; unsure points count less.
+- ③ Variables: **zone analysis** (time inside, entries, first time inside / first entry, visit lengths, minimum visit)
+  and a **heatmap** of any point.
+- Display: **align to the animal** (the view turns so the animal faces up); ④ Save: **egocentric table**.
+- ④ Save: **NWB** export, zones table, heatmap picture, **video with the points** drawn on it, and the **worst frames
+  for DeepLabCut** (images + CollectedData csv in the labeled-data layout, with a README).
+- Needs two new libraries (pynwb, ndx-pose): they are installed automatically at the next start.
+
 ## 0.1.0 – first version
 - Open a folder (with subfolders) or one file: DeepLabCut (.csv / .h5, single and multi-animal), SLEAP (analysis .h5,
   .csv), Lightning Pose and other DLC-format files, YOLO pose label folders, any table with x / y columns.

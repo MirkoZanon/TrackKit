@@ -77,7 +77,7 @@ const S = {
   plotRange: null, plotRows: { x: true, y: true, p: true, v: false },
 };
 const DISPLAY_DEFAULTS = { size: 5, colorBy: "part", trail: 0, names: false, hideLow: false, skeleton: true, zones: true,
-  bright: 0, contrast: 1, gray: false, dim: 0, hidden: [] };
+  bright: 0, contrast: 1, gray: false, dim: 0, hidden: [], plane: "xy", ego: { on: false, origin: "", heading: "" } };
 const fps = () => S.meta && S.meta.fps;
 const vframe = (i) => (S.meta && S.meta.frames ? S.meta.frames[i] : i);
 const thr = () => +S.settings.likelihood_threshold;
@@ -191,6 +191,7 @@ async function loadDataset(id) {
     const st = m.state || {};
     S.steps = st.steps || []; S.varDefs = st.variables || []; S.calib = st.calib || {};
     S.skeleton = st.skeleton || []; S.display = { ...DISPLAY_DEFAULTS, ...(st.display || {}) };
+    S.display.ego = { ...DISPLAY_DEFAULTS.ego, ...(S.display.ego || {}) }; S.analysis = st.analysis || {}; S.ego = null;
     S.visible = new Set(S.tracks.map((_, t) => t).filter((t) => !(S.display.hidden || []).includes(S.tracks[t])));
     S.sel = 0; S.frame = 0; S.plotRange = null; S.quality = null; S.events = [];
     S.frameCache.clear(); S.lastImg = null;
@@ -200,8 +201,8 @@ async function loadDataset(id) {
     await fetchClean();
     await fetchVars();
     fillDsSelect();
-    renderPoints(); renderSteps(); renderVars(); renderDisplay(); renderExport(); renderCalib();
-    $("#noVideo").classList.toggle("hidden", !!m.video);
+    renderPoints(); renderSteps(); renderVars(); renderDisplay(); renderExport(); renderCalib(); renderPlane(); renderEgo(); renderZones();
+    $("#noVideo").classList.toggle("hidden", !!m.video || m.dims === 3);
     $("#videoName").textContent = m.video ? m.video.name : "no video";
     $("#frameNum").max = S.n - 1;
     showWork();
@@ -316,8 +317,30 @@ function fitView() {
   VIEW.s = s; VIEW.ox = (W - (x1 - x0) * s) / 2 - x0 * s; VIEW.oy = 34 + (H - 34 - (y1 - y0) * s) / 2 - y0 * s; VIEW.fit = s;
   $("#zoomPct").textContent = "fit";
 }
-const toScr = (x, y) => [VIEW.ox + x * VIEW.s, VIEW.oy + y * VIEW.s];
-const toWorld = (sx, sy) => [(sx - VIEW.ox) / VIEW.s, (sy - VIEW.oy) / VIEW.s];
+// "Align to the animal": the picture is turned around the centre point so that the animal faces up.
+// S.ego = { ox, oy, cos, sin, cx, cy } for the frame shown (null = normal view)
+function egoMap(x, y) { const e = S.ego; if (!e) return [x, y]; const dx = x - e.ox, dy = y - e.oy; return [e.cx + dx * e.cos - dy * e.sin, e.cy + dx * e.sin + dy * e.cos]; }
+function egoUnmap(x, y) { const e = S.ego; if (!e) return [x, y]; const dx = x - e.cx, dy = y - e.cy; return [e.ox + dx * e.cos + dy * e.sin, e.oy - dx * e.sin + dy * e.cos]; }
+const toScr = (x, y) => { [x, y] = egoMap(x, y); return [VIEW.ox + x * VIEW.s, VIEW.oy + y * VIEW.s]; };
+const toWorld = (sx, sy) => egoUnmap((sx - VIEW.ox) / VIEW.s, (sy - VIEW.oy) / VIEW.s);
+function namedPoint(name, i, raw) {   // x, y of a point by name (track, body part of the only animal, or a new point)
+  let t = S.tracks.indexOf(name);
+  if (t < 0 && S.meta.individuals.length === 1) t = S.meta.bodyparts.indexOf(name);
+  if (t >= 0) return [ptX(i, t, raw), ptY(i, t, raw)];
+  const k = S.vars.points.indexOf(name), np = S.vars.points.length;
+  if (k >= 0) return [S.vars.P[(i * np + k) * 2], S.vars.P[(i * np + k) * 2 + 1]];
+  return [NaN, NaN];
+}
+function updateEgo() {
+  const e = S.display.ego;
+  if (!e || !e.on || !e.origin || !e.heading || S.measuring || S.zoneDraw) { S.ego = null; return; }
+  const raw = S.mode === "raw";
+  const [ox, oy] = namedPoint(e.origin, S.frame, raw), [hx, hy] = namedPoint(e.heading, S.frame, raw);
+  if (!isFinite(ox) || !isFinite(hx) || (ox === hx && oy === hy)) return;     // keep the last good one
+  const [x0, y0, x1, y1] = world();
+  const phi = -Math.PI / 2 - Math.atan2(hy - oy, hx - ox);
+  S.ego = { ox, oy, cos: Math.cos(phi), sin: Math.sin(phi), phi, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 };
+}
 function zoomAt(f, sx, sy) {
   const ns = clamp(VIEW.s * f, VIEW.fit * 0.5, VIEW.fit * 40);
   VIEW.ox = sx - (sx - VIEW.ox) * ns / VIEW.s; VIEW.oy = sy - (sy - VIEW.oy) * ns / VIEW.s; VIEW.s = ns;
@@ -376,7 +399,9 @@ function drawViewer() {
   const [x0, y0, x1, y1] = world();
   const v = S.meta.video;
   const img = cachedFrame(S.frame) || S.lastImg;
+  updateEgo();
   c.save(); c.translate(VIEW.ox, VIEW.oy); c.scale(VIEW.s, VIEW.s);
+  if (S.ego) { c.translate(S.ego.cx, S.ego.cy); c.rotate(S.ego.phi); c.translate(-S.ego.ox, -S.ego.oy); }
   if (v && img) {
     c.imageSmoothingEnabled = VIEW.s / VIEW.fit < 3;
     c.drawImage(img, 0, 0, v.width, v.height);
@@ -397,7 +422,8 @@ function drawViewer() {
   const t = S.sel;
   if (S.T) {
     const st = ST(i, t), p = RP(i, t);
-    parts.push(`<b>${esc(S.tracks[t])}</b> ${isFinite(CX(i, t)) ? `${CX(i, t).toFixed(1)}, ${CY(i, t).toFixed(1)}` : "—"}` +
+    const ax = S.meta.plane || "xy", flip = ax[1] === "z" ? -1 : 1;
+    parts.push(`<b>${esc(S.tracks[t])}</b> ${isFinite(CX(i, t)) ? `${ax[0]} ${CX(i, t).toFixed(1)}, ${ax[1]} ${(flip * CY(i, t)).toFixed(1)}` : "—"}` +
       (isFinite(p) ? ` · p ${p.toFixed(2)}` : "") + (st ? ` · ${statusWords(st)}` : ""));
   }
   $("#vinfo").innerHTML = parts.join(" · ");
@@ -411,7 +437,7 @@ function drawOverlay(c) {
   const vis = [...S.visible];
   const pos = (ii, t) => [ptX(ii, t, raw), ptY(ii, t, raw)];
   // zones
-  if (d.zones) for (const vd of S.varDefs) {
+  if (d.zones && (S.meta.plane || "xy") === "xy") for (const vd of S.varDefs) {
     if (vd.type !== "zone") continue;
     const p = vd.params || {};
     c.save(); c.setLineDash([6, 4]); c.strokeStyle = "rgba(255,255,255,.75)"; c.lineWidth = 1.5; c.fillStyle = "rgba(18,138,134,.12)";
@@ -752,10 +778,11 @@ function speedSeries() {
 function plotRows() {
   const t = S.sel, rows = [];
   if (!S.meta) return rows;
-  if (S.plotRows.x) rows.push({ name: "x", unit: "px", raw: (i) => RX(i, t), cl: (i) => CX(i, t), status: true });
-  if (S.plotRows.y) rows.push({ name: "y", unit: "px", raw: (i) => RY(i, t), cl: (i) => CY(i, t), status: true, invert: true });
+  const ax = S.meta.plane || "xy", u = S.meta.coord_unit || "px";
+  if (S.plotRows.x) rows.push({ name: ax[0], unit: u, raw: (i) => RX(i, t), cl: (i) => CX(i, t), status: true });
+  if (S.plotRows.y) rows.push({ name: ax[1], unit: u, raw: (i) => RY(i, t), cl: (i) => CY(i, t), status: true, invert: true });
   if (S.plotRows.p && S.meta.has_likelihood) rows.push({ name: "likelihood", unit: "", raw: (i) => RP(i, t), cl: null, fixed: [0, 1], thr: thr() });
-  if (S.plotRows.v) { const sp = speedSeries(); rows.push({ name: "speed", unit: "px/frame", raw: (i) => sp.raw[i], cl: (i) => sp.cl[i], status: true }); }
+  if (S.plotRows.v) { const sp = speedSeries(); rows.push({ name: "speed", unit: `${u}/frame`, raw: (i) => sp.raw[i], cl: (i) => sp.cl[i], status: true }); }
   const nv = S.vars.ids.length;
   S.varDefs.forEach((d) => {
     const k = S.vars.ids.indexOf(d.id);
@@ -1040,11 +1067,17 @@ const STEP_UI = {
       { k: "window", l: "Window", type: "num", unit: "frames", min: 3, step: 2, showIf: ["method", ["savgol", "median", "mean"]], seconds: true },
       { k: "order", l: "Polynomial order", type: "num", min: 1, max: 5, showIf: ["method", ["savgol"]] },
       { k: "sigma", l: "Sigma", type: "num", unit: "frames", step: 0.5, showIf: ["method", ["gaussian"]] }] },
+  kalman: { title: "Kalman filter", verb: "smoothed or filled",
+    params: [{ k: "noise", l: "Measurement noise", type: "num", unit: "px (sd)", step: 0.5, min: 0.1, help: "knoise" },
+      { k: "accel", l: "Movement freedom", type: "num", unit: "px / frame² (sd)", step: 0.5, min: 0.01, help: "kaccel" },
+      { k: "use_p", l: "Likelihood", type: "check", text: "unsure points count less" },
+      { k: "max_gap", l: "Fill gaps up to", type: "num", unit: "frames", min: 0, seconds: true },
+      { k: "gate", l: "Replace outliers", type: "num", unit: "σ (0 = off)", step: 0.5, min: 0 }] },
   swap: { title: "Swap identities", verb: "swapped", multiOnly: true,
     params: [{ k: "a", l: "Animal", type: "ind" }, { k: "b", l: "with", type: "ind" },
       { k: "start", l: "From frame", type: "frame" }, { k: "end", l: "to frame", type: "frame" }] },
 };
-const STEP_ORDER = ["likelihood", "bounds", "jumps", "speed", "skeleton", "interpolate", "smooth", "swap"];
+const STEP_ORDER = ["likelihood", "bounds", "jumps", "speed", "skeleton", "interpolate", "smooth", "kalman", "swap"];
 
 function renderSteps() {
   const el = $("#steps");
@@ -1175,7 +1208,7 @@ $("#btnAddStep").onclick = (e) => {
     if (t === "likelihood") st.params.threshold = thr();
     if (t === "swap") { st.params.a = S.meta.individuals[0]; st.params.b = S.meta.individuals[1]; st.params.start = S.frame; st.params.end = Math.min(S.n - 1, S.frame + 30); }
     // a sensible place: filters before interpolation, smoothing last
-    const rank = (x) => ["swap", "likelihood", "bounds", "jumps", "speed", "skeleton", "interpolate", "smooth"].indexOf(x);
+    const rank = (x) => ["swap", "likelihood", "bounds", "jumps", "speed", "skeleton", "interpolate", "kalman", "smooth"].indexOf(x);
     let at = S.steps.findIndex((s) => rank(s.type) > rank(t)); if (at < 0) at = S.steps.length;
     S.steps.splice(at, 0, st); m.classList.add("hidden"); renderSteps(); saveSteps();
   }));
@@ -1291,7 +1324,7 @@ async function saveVars() {
   try {
     const d = await api(`/api/config/${S.sid}`, { variables: S.varDefs });
     S.varInfo = d.vars; setSaved(d.saved);
-    await fetchVars(); renderVars(); renderPoints(); drawAll();
+    await fetchVars(); renderVars(); renderPoints(); renderEgo(); renderZones(); drawAll();
   } catch (e) { toast(e.message, true); }
 }
 function renderCalib() {
@@ -1376,18 +1409,23 @@ function renderExport() {
   const s = S.settings;
   $("#eFormat").value = s.export_format; $("#eLike").value = s.export_likelihood; $("#eLong").checked = s.export_long;
   $("#eVirt").checked = s.export_virtual; $("#eDec").value = s.export_decimals;
+  $("#eEgo").checked = !!s.export_ego; $("#eHeat").checked = s.export_heatmap !== false;
   const fmtSame = $("#eFormat option[value=same]");
-  fmtSame.textContent = S.meta.fmt === "sleap-h5" ? "same format (SLEAP analysis .h5)" :
-    ["dlc", "dlc-ma"].includes(S.meta.fmt) ? "same format (DeepLabCut .csv)" : "DeepLabCut-style .csv";
+  fmtSame.textContent = { "sleap-h5": "same format (SLEAP analysis .h5)", dlc: "same format (DeepLabCut .csv)", "dlc-ma": "same format (DeepLabCut .csv)",
+    generic: "same table, cleaned values", anipose: "same format (Anipose .csv)", nwb: "same format (NWB)" }[S.meta.fmt] || "DeepLabCut-style .csv";
+  $("#rStart").value = 0; $("#rEnd").value = S.n - 1; $("#rStart").max = $("#rEnd").max = S.n - 1;
+  $("#renderCard").classList.toggle("hidden", !S.meta.video); $("#dlcCard").classList.toggle("hidden", !S.meta.video);
   $("#exportRes").innerHTML = "";
   const others = (S.scan ? S.scan.datasets : []).filter((x) => x.id !== S.sid);
   $("#batchList").innerHTML = others.length ? others.map((x) => `<label><input type="checkbox" data-id="${x.id}"> ${esc(x.label)} <span class="small muted">${esc(baseName(x.rel))}</span><span class="st" data-st="${x.id}"></span></label>`).join("")
     : '<span class="small muted">No other files in this folder.</span>';
   $("#btnBatch").disabled = !others.length;
 }
-[["#eFormat", "export_format"], ["#eLike", "export_likelihood"], ["#eLong", "export_long"], ["#eVirt", "export_virtual"], ["#eDec", "export_decimals"]].forEach(([sel, k]) =>
+[["#eFormat", "export_format"], ["#eLike", "export_likelihood"], ["#eLong", "export_long"], ["#eVirt", "export_virtual"], ["#eDec", "export_decimals"],
+  ["#eEgo", "export_ego"], ["#eHeat", "export_heatmap"]].forEach(([sel, k]) =>
   ($(sel).onchange = (e) => { S.settings[k] = e.target.type === "checkbox" ? e.target.checked : e.target.type === "number" ? +e.target.value : e.target.value; api("/api/settings", { [k]: S.settings[k] }).catch(() => {}); }));
-function exportOpts() { return { format: $("#eFormat").value, likelihood: $("#eLike").value, long: $("#eLong").checked, virtual: $("#eVirt").checked, decimals: +$("#eDec").value }; }
+function exportOpts() { return { format: $("#eFormat").value, likelihood: $("#eLike").value, long: $("#eLong").checked, virtual: $("#eVirt").checked, decimals: +$("#eDec").value,
+  ego: $("#eEgo").checked, heatmap: $("#eHeat").checked }; }
 $("#btnExport").onclick = async () => {
   $("#btnExport").disabled = true;
   try {
@@ -1395,6 +1433,7 @@ $("#btnExport").onclick = async () => {
     $("#exportRes").innerHTML = `<p>✔ Saved in <button class="linklike" data-rev="${esc(d.folder)}">${esc(d.folder)}</button></p>` +
       d.files.map((f) => `<div class="file">📄 <code title="${esc(f)}">${esc(baseName(f))}</code><button class="linklike small" data-rev="${esc(f)}">show</button></div>`).join("");
     $$("#exportRes [data-rev]").forEach((b) => (b.onclick = () => api("/api/reveal", { path: b.dataset.rev }).catch((e) => toast(e.message, true))));
+    if (d.notes && d.notes.length) $("#exportRes").innerHTML += d.notes.map((n) => `<p class="small warn">⚠ ${esc(n)}</p>`).join("");
     toast("✔ Saved – the report explains every change.");
   } catch (e) { toast(e.message, true, 8000); }
   finally { $("#btnExport").disabled = false; }
@@ -1431,6 +1470,137 @@ $("#btnLoadRecipe").onclick = async () => {
     renderSteps(); renderVars(); renderDisplay(); renderCalib(); renderPoints(); drawAll(); runCheckSoon();
     toast("✔ Recipe loaded.");
   } catch (e) { toast(e.message, true); }
+};
+
+// ============================================================================ 3D views
+function renderPlane() {
+  const is3 = S.meta.dims === 3;
+  $("#planeSel").classList.toggle("hidden", !is3);
+  $$("#planeSel button").forEach((b) => b.classList.toggle("on", b.dataset.p === (S.meta.plane || "xy")));
+}
+$$("#planeSel button").forEach((b) => (b.onclick = async () => {
+  if (!S.sid || b.dataset.p === S.meta.plane) return;
+  S.display.plane = b.dataset.p;
+  busy(true, "Turning the view…");
+  try {
+    const d = await api(`/api/config/${S.sid}`, { display: S.display });
+    if (d.meta) { S.meta = d.meta; }
+    S.raw = new Float32Array((await apiBin(`/api/raw/${S.sid}`)).buf);
+    await fetchClean(); await fetchVars();
+    renderPlane(); fitView(); drawAll();
+  } catch (e) { toast(e.message, true); }
+  finally { busy(false); }
+}));
+
+// ============================================================================ align to the animal (egocentric)
+function egoPointNames() { return [...(S.meta.individuals.length > 1 ? S.tracks : S.meta.bodyparts), ...S.vars.points]; }
+function renderEgo() {
+  const e = S.display.ego, names = egoPointNames();
+  const opts = (v) => `<option value=""></option>` + names.map((n) => `<option ${n === v ? "selected" : ""}>${esc(n)}</option>`).join("");
+  if (!e.heading) { e.heading = names.find((n) => /nose|head|snout/i.test(n)) || names[0] || ""; e.auto = true; }
+  if (!e.origin || (e.auto && S.vars.points.length && !S.vars.points.includes(e.origin))) {   // a centre: a new point, else a body part of the same animal
+    const same = (n) => !n.includes("/") || n.split("/")[0] === e.heading.split("/")[0];
+    e.origin = S.vars.points[0] || names.find((n) => same(n) && n !== e.heading && /cent|body|back|spine|mid|neck/i.test(n))
+      || names.find((n) => same(n) && n !== e.heading && /tail|base/i.test(n)) || names.find((n) => same(n) && n !== e.heading) || "";
+    e.auto = true;
+  }
+  $("#egoOrigin").innerHTML = opts(e.origin); $("#egoHeading").innerHTML = opts(e.heading);
+  $("#egoOn").checked = !!e.on;
+  $("#btnEgo").classList.toggle("hidden", !e.on); $("#btnEgo").classList.toggle("on", !!e.on);
+}
+function setEgo(patch) {
+  Object.assign(S.display.ego, patch);
+  if (!S.display.ego.on) S.ego = null;
+  renderEgo(); fitView(); drawViewer(); saveDisplay();
+}
+$("#egoOn").onchange = (e) => setEgo({ on: e.target.checked });
+$("#egoOrigin").onchange = (e) => setEgo({ origin: e.target.value, auto: false });
+$("#egoHeading").onchange = (e) => setEgo({ heading: e.target.value, auto: false });
+$("#btnEgo").onclick = () => setEgo({ on: false });
+
+// ============================================================================ zones and heatmap
+async function renderZones() {
+  const zs = S.varDefs.filter((d) => d.type === "zone");
+  $("#zoneCard").classList.toggle("hidden", !zs.length);
+  $("#zMin").value = S.analysis.min_frames || 1;
+  let d;
+  try { d = await api(`/api/zones/${S.sid}`, undefined, "GET"); } catch (e) { return; }
+  if (!d) return;
+  const u = d.unit, f = (v, k = 1) => (v == null ? "–" : (+v).toFixed(k));
+  $("#zoneTable").innerHTML = d.zones.length ? `<div class="ztwrap"><table class="zt"><tr><th>zone</th><th>time in (${u})</th><th>%</th><th>entries</th>
+      <th title="first frame inside (0 if it starts inside)">first in (${u})</th><th title="first entry from outside">1st entry (${u})</th><th>mean visit (${u})</th></tr>` +
+    d.zones.map((z) => `<tr><td title="${esc(z.point || "")}">${esc(z.name)}</td><td>${f(z.time_inside)}</td><td>${z.fraction == null ? "–" : (z.fraction * 100).toFixed(1)}</td>
+      <td>${z.entries}${z.starts_inside ? "*" : ""}</td><td>${f(z.latency)}</td><td>${f(z.latency_entry)}</td><td>${f(z.mean_visit)}</td></tr>`).join("") +
+    `</table></div>${d.zones.some((z) => z.starts_inside) ? '<p class="small muted">* starts inside: the first visit is not counted as an entry.</p>' : ""}` : "";
+  const pts = d.points || [];
+  const hp = S.analysis.heat_point || d.heat_point;
+  $("#hPoint").innerHTML = pts.map((n) => `<option ${n === hp ? "selected" : ""}>${esc(n)}</option>`).join("");
+  $("#hBins").value = S.analysis.heat_bins || 64; $("#hSigma").value = S.analysis.heat_sigma ?? 1.5;
+  $("#heatCard").classList.toggle("hidden", S.meta.dims === 3);
+  if (!$("#heatBox").classList.contains("hidden")) showHeat();
+}
+async function saveAnalysis(patch) {
+  Object.assign(S.analysis, patch);
+  try { const d = await api(`/api/config/${S.sid}`, { analysis: S.analysis }); setSaved(d.saved); } catch (e) { toast(e.message, true); }
+  renderZones();
+}
+$("#zMin").onchange = (e) => saveAnalysis({ min_frames: Math.max(1, Math.round(+e.target.value || 1)) });
+$("#hPoint").onchange = (e) => saveAnalysis({ heat_point: e.target.value });
+$("#hBins").onchange = (e) => saveAnalysis({ heat_bins: clamp(Math.round(+e.target.value || 64), 8, 256) });
+$("#hSigma").onchange = (e) => saveAnalysis({ heat_sigma: clamp(+e.target.value || 0, 0, 10) });
+function showHeat() {
+  $("#heatBox").classList.remove("hidden");
+  $("#heatImg").src = `/api/heatmap/${S.sid}?` + qs({ point: $("#hPoint").value, bins: $("#hBins").value, sigma: $("#hSigma").value, t: Date.now() });
+  $("#btnHeat").textContent = "Refresh";
+}
+$("#btnHeat").onclick = showHeat;
+$("#heatImg").onclick = (e) => e.target.classList.toggle("big");
+
+// ============================================================================ video with the points, frames for DeepLabCut
+$$("[data-rhere]").forEach((b) => (b.onclick = () => { $("#" + b.dataset.rhere).value = S.frame; }));
+$("#rAll").onclick = () => { $("#rStart").value = 0; $("#rEnd").value = S.n - 1; };
+function trackJob(onDone) {
+  $("#jobBox").classList.remove("hidden"); $("#jobRes").innerHTML = ""; $("#jobBar").style.width = "0";
+  $("#btnRender").disabled = $("#btnDlc").disabled = true;
+  const iv = setInterval(async () => {
+    const d = await api("/api/job", undefined, "GET").catch(() => null); if (!d) return;
+    $("#jobBar").style.width = d.total ? `${(100 * d.done / d.total).toFixed(1)}%` : "0";
+    $("#jobRes").textContent = d.total ? `${d.done.toLocaleString()} / ${d.total.toLocaleString()}` : "starting…";
+    if (d.running) return;
+    clearInterval(iv); $("#btnRender").disabled = $("#btnDlc").disabled = false;
+    if (d.error) { $("#jobRes").innerHTML = d.error === "cancelled" ? "Stopped." : `<span class="warn">⚠ ${esc(d.error)}</span>`; return; }
+    onDone(d.result);
+  }, 500);
+}
+const revealBtn = (p, label) => `<button class="linklike small" data-rev="${esc(p)}">${esc(label)}</button>`;
+function bindReveal(root) { root.querySelectorAll("[data-rev]").forEach((b) => (b.onclick = () => api("/api/reveal", { path: b.dataset.rev }).catch((e) => toast(e.message, true)))); }
+$("#jobCancel").onclick = () => api("/api/job/cancel", {}).catch(() => {});
+$("#btnRender").onclick = async () => {
+  const d = S.display, a = +$("#rStart").value || 0, b = Math.min(S.n - 1, +$("#rEnd").value || 0);
+  if (b < a) { toast("The end frame is before the start frame.", true); return; }
+  const body = { start: a, end: b, which: $("#rWhich").value, scale: +$("#rScale").value, speed: +$("#rSpeed").value,
+    size: +d.size, trail: +d.trail, names: d.names, skeleton: d.skeleton, zones: d.zones, dim: +d.dim, hide_low: d.hideLow,
+    colors: S.tracks.map((_, t) => colorOf(t)), visible: [...S.visible] };
+  try {
+    await api(`/api/render/${S.sid}`, body);
+    $("#jobWhat").textContent = `🎬 Making the video (${(b - a + 1).toLocaleString()} frames)`;
+    trackJob((r) => {
+      $("#jobRes").innerHTML = `✔ ${revealBtn(r.path, baseName(r.path))} · ${r.size[0]}×${r.size[1]} · ${r.fps.toFixed(1)} fps`;
+      bindReveal($("#jobRes")); toast("✔ Video saved.");
+    });
+  } catch (e) { toast(e.message, true, 8000); }
+};
+$("#btnDlc").onclick = async () => {
+  try {
+    const r0 = await api(`/api/dlcframes/${S.sid}`, { n: +$("#dN").value || 20, min_gap: +$("#dGap").value || 30, prefill: $("#dPrefill").value, threshold: thr() });
+    $("#jobWhat").textContent = `🏷 Extracting ${r0.n} frames`;
+    trackJob((r) => {
+      $("#jobRes").innerHTML = `✔ ${r.images} frames in ${revealBtn(r.folder, r.folder)}<br>Frames: ${r.frames.join(", ")}<br>
+        Scorer <b>${esc(r.scorer)}</b>${r.config ? ` (from ${esc(r.config)})` : " – no DeepLabCut config.yaml found above the data"} ·
+        read ${revealBtn(r.readme, "README_DeepLabCut.txt")} for the next steps.`;
+      bindReveal($("#jobRes"));
+    });
+  } catch (e) { toast(e.message, true, 8000); }
 };
 
 // ============================================================================ tabs, layout, keys

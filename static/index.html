@@ -51,6 +51,10 @@
             <div class="fmt"><b>SLEAP</b><small>analysis .h5 (File → Export Analysis HDF5) · .csv export</small></div>
             <div class="fmt"><b>YOLO pose</b><small>Ultralytics label folders (one .txt per frame, <code>save_txt=True</code>)</small></div>
             <div class="fmt"><b>Any table</b><small>.csv with columns like <code>nose_x, nose_y, nose_likelihood</code></small></div>
+            <div class="fmt"><b>3D</b><small>Anipose <code>.csv</code> · DANNCE <code>.mat</code> · DeepLabCut 3D</small></div>
+            <div class="fmt"><b>Facemap · MMPose</b><small><code>_FacemapPose.h5</code> · MMPose inferencer <code>.json</code></small></div>
+            <div class="fmt"><b>idtracker.ai · TRex</b><small>trajectories (.h5 / .npy / .csv) · TRex <code>_fish0.npz</code> exports</small></div>
+            <div class="fmt"><b>NWB</b><small><code>.nwb</code> files with pose data (ndx-pose)</small></div>
           </div>
           <p class="small muted">A folder is searched with its subfolders. Each tracking file is matched with its video by name
             (e.g. <code>mouse1.mp4</code> ↔ <code>mouse1DLC_resnet50….csv</code>).</p>
@@ -94,6 +98,10 @@
         <div class="seg" id="viewMode" title="What to show">
           <button data-v="clean" class="on">Cleaned</button><button data-v="raw">Original</button><button data-v="both">Both</button>
         </div>
+        <div class="seg hidden" id="planeSel" title="3D data: which side to look from">
+          <button data-p="xy" class="on">top x–y</button><button data-p="xz">side x–z</button><button data-p="yz">side y–z</button>
+        </div>
+        <button id="btnEgo" class="hidden" title="Align to the animal (set the points in Display)">⟳ Aligned</button>
         <button id="btnEdit" title="Correct points by hand: drag a point, Delete to remove it, R to restore it (E)">✎ Correct</button>
         <button id="btnMeasure" class="hidden" title="Click two points of known distance">📏</button>
         <span class="zoomctl"><button data-z="-" title="Zoom out (wheel)">−</button><span id="zoomPct">fit</span><button data-z="+" title="Zoom in (wheel) – drag to move">+</button><button data-z="fit" title="Fit (double-click)">⤢</button></span>
@@ -213,6 +221,21 @@
         <button id="btnAddVar" class="primary">＋ Add a variable</button>
         <div id="varMenu" class="menu hidden"></div>
       </div>
+      <div class="card" id="zoneCard">
+        <div class="ch"><b>Zones</b><span class="info" data-help="zones">i</span><span class="spacer"></span>
+          <span class="small muted">a visit lasts at least</span>&nbsp;<input type="number" id="zMin" min="1" step="1" class="tiny">&nbsp;<span class="small muted">frames</span></div>
+        <div id="zoneTable" class="small"></div>
+      </div>
+      <div class="card" id="heatCard">
+        <div class="ch"><b>Heatmap</b><span class="info" data-help="heatmap">i</span><span class="spacer"></span>
+          <button class="small" id="btnHeat">Show</button></div>
+        <div class="grid2">
+          <label class="lbl">Point</label><select id="hPoint"></select>
+          <label class="lbl">Squares</label><span class="inline"><input type="number" id="hBins" min="8" max="256" step="8" class="tiny"> <span class="small muted">across</span>
+            · smooth <input type="number" id="hSigma" min="0" max="10" step="0.5" class="tiny"></span>
+        </div>
+        <div id="heatBox" class="heatbox hidden"><img id="heatImg" alt="heatmap"></div>
+      </div>
     </div>
 
     <!-- ---------------------------------------------------------------- display -->
@@ -231,6 +254,15 @@
           <label class="lbl">Skeleton</label><label class="chk"><input type="checkbox" id="dSkel"> show</label>
           <label class="lbl">Zones</label><label class="chk"><input type="checkbox" id="dZones"> show</label>
         </div>
+      </div>
+      <div class="card">
+        <div class="ch"><b>Align to the animal</b><span class="info" data-help="ego">i</span></div>
+        <div class="grid2">
+          <label class="lbl">View</label><label class="chk"><input type="checkbox" id="egoOn"> turn the picture so the animal always faces up</label>
+          <label class="lbl">Centre</label><select id="egoOrigin"></select>
+          <label class="lbl">Facing</label><select id="egoHeading"></select>
+        </div>
+        <p class="small muted">The same points give the egocentric table in ④ Save.</p>
       </div>
       <div class="card">
         <div class="ch"><b>Video</b></div>
@@ -259,17 +291,44 @@
         <div class="grid2">
           <label class="lbl">Cleaned data as</label>
           <select id="eFormat"><option value="same">same format as the original</option><option value="dlc">DeepLabCut .csv</option>
-            <option value="long">long table (one row per frame and point)</option></select>
+            <option value="long">long table (one row per frame and point)</option>
+            <option value="nwb">NWB (ndx-pose)</option></select>
           <label class="lbl">Likelihood <span class="info" data-help="elike">i</span></label>
           <select id="eLike"><option value="mark">removed → 0, filled / corrected → 1</option><option value="keep">keep the original values</option></select>
           <label class="lbl">Also</label>
           <div><label class="chk"><input type="checkbox" id="eLong"> long table (frame, point, x, y, status)</label><br>
-            <label class="chk"><input type="checkbox" id="eVirt"> new points (centroids) in the file</label></div>
+            <label class="chk"><input type="checkbox" id="eVirt"> new points (centroids) in the file</label><br>
+            <label class="chk"><input type="checkbox" id="eEgo"> egocentric table <span class="info" data-help="ego">i</span></label><br>
+            <label class="chk"><input type="checkbox" id="eHeat"> heatmap picture</label></div>
           <label class="lbl">Decimals</label><input type="number" id="eDec" min="0" max="8">
         </div>
       </div>
       <button class="go wide big" id="btnExport">💾 Save this dataset</button>
       <div id="exportRes" class="exportres"></div>
+      <div class="card" id="renderCard">
+        <div class="ch"><b>🎬 Video with the points</b><span class="info" data-help="render">i</span></div>
+        <div class="grid2">
+          <label class="lbl">From frame</label><span class="inline"><input type="number" id="rStart" min="0"><button class="small" data-rhere="rStart">← here</button></span>
+          <label class="lbl">to frame</label><span class="inline"><input type="number" id="rEnd" min="0"><button class="small" data-rhere="rEnd">← here</button>
+            <button class="linklike small" id="rAll">all</button></span>
+          <label class="lbl">Points</label><select id="rWhich"><option value="clean">cleaned</option><option value="raw">original</option></select>
+          <label class="lbl">Size</label><select id="rScale"><option value="1">full size</option><option value="0.75">75%</option><option value="0.5" selected>50%</option><option value="0.25">25%</option></select>
+          <label class="lbl">Speed</label><select id="rSpeed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+        </div>
+        <p class="small muted">Drawn like the view now (colours, size, trail, names, skeleton, hidden points, zones).</p>
+        <p class="inline"><button id="btnRender" class="primary">🎬 Make the video</button><span id="rInfo" class="small muted"></span></p>
+      </div>
+      <div class="card" id="dlcCard">
+        <div class="ch"><b>🏷 Frames to label again (DeepLabCut)</b><span class="info" data-help="dlcframes">i</span></div>
+        <div class="grid2">
+          <label class="lbl">How many</label><span class="inline"><input type="number" id="dN" min="1" max="500" value="20"> <span class="small muted">frames</span></span>
+          <label class="lbl">At least</label><span class="inline"><input type="number" id="dGap" min="1" value="30"> <span class="small muted">frames apart</span></span>
+          <label class="lbl">Start from</label><select id="dPrefill"><option value="clean">the cleaned points</option><option value="raw">the original points</option><option value="none">nothing (empty)</option></select>
+        </div>
+        <p class="inline"><button id="btnDlc" class="primary">🏷 Extract the worst frames</button><span id="dInfo" class="small muted"></span></p>
+      </div>
+      <div id="jobBox" class="card hidden"><div class="ch"><b id="jobWhat"></b><span class="spacer"></span><button class="small ghost" id="jobCancel">Stop</button></div>
+        <div class="bar"><div id="jobBar"></div></div><div id="jobRes" class="small"></div></div>
       <div class="card">
         <div class="ch"><b>Same recipe for other files</b><span class="info" data-help="batch">i</span></div>
         <p class="small muted">Applies this cleaning recipe, skeleton, units and variables to the files you tick (their own hand corrections

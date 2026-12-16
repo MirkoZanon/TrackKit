@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import re
 import json
 import os
 import socket
@@ -24,6 +25,7 @@ from pathlib import Path
 import numpy as np
 from flask import Flask, Response, jsonify, request, send_from_directory
 
+import exports
 import launcher
 import processing as pr
 import trackio
@@ -49,6 +51,8 @@ DEFAULTS = {
     "export_long": False,         # also a long table (one row per frame and point)
     "export_virtual": True,       # add your centroid points to the cleaned file
     "export_decimals": 3,
+    "export_ego": False,          # also a table of egocentric coordinates
+    "export_heatmap": True,       # also a heatmap picture
     "update_check": True,
     "update_auto": True,
     "update_cache": {},
@@ -91,10 +95,10 @@ def clean_settings(new: dict, old: dict) -> dict:
                 pass
     num("frame_width", 320, 4096, int); num("jpeg_quality", 40, 98, int)
     num("likelihood_threshold", 0, 1); num("export_decimals", 0, 8, int)
-    for k, opts in (("export_format", ("same", "dlc", "long")), ("export_likelihood", ("keep", "mark"))):
+    for k, opts in (("export_format", ("same", "dlc", "long", "nwb")), ("export_likelihood", ("keep", "mark"))):
         if new.get(k) in opts:
             s[k] = new[k]
-    for k in ("export_long", "export_virtual", "update_check", "update_auto"):
+    for k in ("export_long", "export_virtual", "export_ego", "export_heatmap", "update_check", "update_auto"):
         if k in new:
             s[k] = bool(new[k])
     return s
@@ -143,7 +147,7 @@ def pick_file_dialog(prompt="Choose a file", kind="data") -> str:
     if kind == "video":
         ft = [("Videos", " ".join("*" + e for e in sorted(trackio.VIDEO_EXTS))), ("All files", "*")]
     else:
-        ft = [("Tracking data", "*.csv *.h5 *.hdf5 *.tsv"), ("All files", "*")]
+        ft = [("Tracking data", "*.csv *.h5 *.hdf5 *.tsv *.nwb *.mat *.json *.npy *.npz"), ("All files", "*")]
     code = ("import tkinter as tk; from tkinter import filedialog; r = tk.Tk(); r.withdraw(); "
             "r.attributes('-topmost', True); "
             f"print(filedialog.askopenfilename(title={prompt!r}, filetypes={ft!r})); r.destroy()")
@@ -321,7 +325,9 @@ class Session:
         self.ds = trackio.read(entry["path"], entry["fmt"], video_size=size)
         self.tracks = self.ds.tracks
         self.state = self.load_state()
-        if self.state.get("video") and not self.video and Path(self.state["video"]).exists():
+        if self.ds.dims == 3:                   # 3D coordinates don't sit on a camera picture
+            self.video, self.vinfo = None, {}
+        elif self.state.get("video") and not self.video and Path(self.state["video"]).exists():
             self.set_video(self.state["video"], save=False)
         if not self.state.get("skeleton"):
             self.state["skeleton"] = self.ds.skeleton
@@ -333,7 +339,9 @@ class Session:
     @property
     def stem(self) -> str:
         p = Path(self.entry["path"])
-        return p.name.rsplit("_*", 1)[0] if self.entry["fmt"] == "yolo" else p.stem
+        if "*" in p.name:                       # file sets (YOLO labels, TRex): <video>_*.txt, <video>_fish*.npz
+            return re.sub(r"_?\*.*$", "", p.name) or "data"
+        return p.stem
 
     @property
     def out_dir(self) -> Path:
@@ -347,7 +355,7 @@ class Session:
         return self.out_dir / f"{self.stem}.trackkit.json"
 
     def load_state(self) -> dict:
-        st = {"steps": [], "manual": [], "variables": [], "display": {}, "calib": {}, "skeleton": []}
+        st = {"steps": [], "manual": [], "variables": [], "display": {}, "calib": {}, "skeleton": [], "analysis": {}}
         try:
             st.update(json.loads(self.state_file.read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -381,7 +389,7 @@ class Session:
             f = float(c.get("fps") or 0)
         except (TypeError, ValueError):
             f = 0
-        return f or self.vinfo.get("fps") or None
+        return f or self.vinfo.get("fps") or self.ds.meta.get("fps") or None
 
     @property
     def scale(self):
@@ -408,20 +416,34 @@ class Session:
                     out.append((k * nb + ia, k * nb + ib))
         return out
 
+    @property
+    def plane(self) -> str:
+        p = (self.state.get("display") or {}).get("plane") or "xy"
+        return p if p in ("xy", "xz", "yz") and self.ds.dims == 3 else "xy"
+
+    def proj(self, x, y, z):
+        """The two coordinates shown for the current view (3D data); x, y for 2D data."""
+        ax = {"x": x, "y": y, "z": z}
+        a, b = ax[self.plane[0]], ax[self.plane[1]]
+        if self.plane[1] == "z" and b is not None:        # side views: z points up on the screen
+            b = -b
+        return a, b
+
     def ctx(self):
         return {"tracks": self.tracks, "edges": self.edges(), "size": self.size, "individuals": self.ds.individuals,
                 "bodyparts": self.ds.bodyparts}
 
     def recompute(self):
         with self.lock:
-            self.clean = pr.run_pipeline({"x": self.ds.x, "y": self.ds.y, "p": self.ds.p}, self.state.get("steps") or [],
-                                         self.state.get("manual") or [], self.ctx())
+            self.clean = pr.run_pipeline({"x": self.ds.x, "y": self.ds.y, "p": self.ds.p, "z": self.ds.z},
+                                         self.state.get("steps") or [], self.state.get("manual") or [], self.ctx())
             self.compute_vars()
 
     def compute_vars(self):
         c = self.state.get("calib") or {}
         vals, pts, info = pr.compute_variables(self.state.get("variables") or [], self.clean["x"], self.clean["y"],
-                                               self.tracks, fps=self.fps, scale=self.scale, unit=c.get("unit") or "cm")
+                                               self.tracks, fps=self.fps, scale=self.scale, unit=c.get("unit") or "cm",
+                                               Z=self.clean.get("z"))
         self.vars = {"values": vals, "points": pts, "info": info}
 
     def time(self):
@@ -436,7 +458,8 @@ class Session:
                 "has_likelihood": ds.has_likelihood, "scorer": ds.scorer, "notes": ds.notes,
                 "video": self.vinfo or None, "fps": self.fps, "state": self.state,
                 "default_skeleton": ds.skeleton, "out_dir": str(self.out_dir),
-                "extent": _extent(ds.x, ds.y)}
+                "extent": _extent(*self.proj(ds.x, ds.y, ds.z)), "dims": ds.dims, "plane": self.plane,
+                "coord_unit": ds.meta.get("coord_unit") or "px", "dlc_config": str(exports.find_dlc_config(ds.path) or "") or None}
 
     def reports(self) -> dict:
         return {"reports": self.clean["reports"], "manual_count": self.clean["manual"],
@@ -493,10 +516,16 @@ def open_path():
         raise FileNotFoundError(f"{p} was not found.")
     if p.is_file():
         fmt = trackio.sniff(p)
-        if not fmt:
-            raise trackio.ReadError(f"{p.name} is not a tracking file TrackKit knows (DeepLabCut, SLEAP, YOLO pose or a table "
-                                    "with x / y columns).")
-        res = trackio.scan(p.parent, single_file=p)
+        trex = trackio._TREX_NAME.match(p.name) and (trackio._is_trex_npz(p) if p.suffix.lower() == ".npz" else trackio._is_trex_csv(p))
+        if not fmt and not trex:
+            raise trackio.ReadError(f"{p.name} is not a tracking file TrackKit knows (DeepLabCut, SLEAP, YOLO pose, Anipose, "
+                                    "DANNCE, Facemap, MMPose, idtracker.ai, TRex, NWB or a table with x / y columns).")
+        if trex:                                    # one file of a TRex set: the set is in its folder
+            res = trackio.scan(p.parent)
+            stem = trackio._TREX_NAME.match(p.name)
+            res["datasets"] = [d for d in res["datasets"] if d["fmt"] == "trex" and Path(d["path"]).name.startswith(stem.group(1) + "_")]
+        else:
+            res = trackio.scan(p.parent, single_file=p)
         folder = p.parent
     else:
         res = trackio.scan(p)
@@ -541,8 +570,10 @@ def _bin(*arrays) -> Response:
 @app.get("/api/raw/<sid>")
 def raw(sid):
     """Original x, y, likelihood as float32, frames × tracks × 3."""
-    ds = session(sid).ds
-    return _bin(np.stack([ds.x, ds.y, ds.p], axis=2).astype(np.float32))
+    s = session(sid)
+    ds = s.ds
+    a, b = s.proj(ds.x, ds.y, ds.z)
+    return _bin(np.stack([a, b, ds.p], axis=2).astype(np.float32))
 
 
 @app.get("/api/clean/<sid>")
@@ -551,7 +582,8 @@ def clean_bin(sid):
     s = session(sid)
     with s.lock:
         c = s.clean
-        return _bin(np.stack([c["x"], c["y"]], axis=2).astype(np.float32), c["s"].astype(np.uint8))
+        a, b = s.proj(c["x"], c["y"], c.get("z"))
+        return _bin(np.stack([a, b], axis=2).astype(np.float32), c["s"].astype(np.uint8))
 
 
 @app.post("/api/steps/<sid>")
@@ -589,7 +621,12 @@ def manual_edit(sid):
         for e in b.get("add", []):
             man[:] = [m for m in man if not (m["row"] == e["row"] and m["track"] == e["track"])]
             if e.get("action") != "forget":
-                man.append({k: e[k] for k in ("row", "track", "action", "x", "y") if k in e})
+                m = {k: e[k] for k in ("row", "track", "action", "x", "y") if k in e}
+                if s.ds.dims == 3 and m.get("action") == "move":
+                    m["plane"] = s.plane
+                    if s.plane[1] == "z":
+                        m["y"] = -float(m["y"])
+                man.append(m)
         if b.get("undo") and man:
             man.pop()
         if b.get("clear"):
@@ -608,10 +645,10 @@ def check(sid):
     which = b.get("which", "raw")
     with s.lock:
         if which == "clean":
-            X, Y, P = s.clean["x"], s.clean["y"], s.clean["p"]
+            X, Y, P, Z = s.clean["x"], s.clean["y"], s.clean["p"], s.clean.get("z")
         else:
-            X, Y, P = s.ds.x, s.ds.y, s.ds.p
-        q = pr.check(X, Y, P, s.tracks, thr=thr, jump=float(jump) if jump else None, edges=s.edges(), fps=s.fps)
+            X, Y, P, Z = s.ds.x, s.ds.y, s.ds.p, s.ds.z
+        q = pr.check(X, Y, P, s.tracks, thr=thr, jump=float(jump) if jump else None, edges=s.edges(), fps=s.fps, Z=Z)
     pf = np.minimum(q.pop("perframe"), 255).astype(np.uint8)
     return jsonify(**q, perframe=base64.b64encode(pf.tobytes()).decode())
 
@@ -620,7 +657,7 @@ def check(sid):
 def suggest(sid):
     s = session(sid)
     thr = float((request.get_json(force=True) or {}).get("threshold", SETTINGS.get("likelihood_threshold", 0.6)))
-    q = pr.check(s.ds.x, s.ds.y, s.ds.p, s.tracks, thr=thr, edges=s.edges(), fps=s.fps)
+    q = pr.check(s.ds.x, s.ds.y, s.ds.p, s.tracks, thr=thr, edges=s.edges(), fps=s.fps, Z=s.ds.z)
     steps = pr.suggest(q["tracks"], s.ds.has_likelihood, thr, s.fps)
     if s.size:
         steps.insert(1 if s.ds.has_likelihood else 0, {"type": "bounds", "params": {"use_video": True}})
@@ -638,9 +675,11 @@ def config(sid):
     b = request.get_json(force=True) or {}
     recalc = False
     with s.lock:
-        for k in ("display",):
+        old_plane = s.plane
+        for k in ("display", "analysis"):
             if k in b:
                 s.state[k] = b[k]
+        plane_changed = s.plane != old_plane     # the page then fetches the data again in the new view
         if "skeleton" in b:
             s.state["skeleton"] = [list(e) for e in b["skeleton"] if len(e) == 2]
             recalc = any(st.get("type") == "skeleton" for st in s.state.get("steps", []))
@@ -653,7 +692,8 @@ def config(sid):
         elif "variables" in b or "calib" in b:
             s.compute_vars()
         saved = s.save_state()
-    return jsonify(saved=saved, vars=s.vars["info"], fps=s.fps, **(s.reports() if recalc else {}))
+    return jsonify(saved=saved, vars=s.vars["info"], fps=s.fps, **(s.reports() if recalc else {}),
+                   **({"meta": s.meta()} if plane_changed else {}))
 
 
 @app.get("/api/vars/<sid>")
@@ -666,7 +706,7 @@ def vars_bin(sid):
         pts = list(s.vars["points"])
         n = s.ds.n
         V = np.stack([s.vars["values"][i] for i in ids], axis=1).astype(np.float32) if ids else np.zeros((n, 0), np.float32)
-        Pt = (np.stack([np.stack(s.vars["points"][p], axis=1) for p in pts], axis=1).astype(np.float32)
+        Pt = (np.stack([np.stack(s.proj(*s.vars["points"][p]), axis=1) for p in pts], axis=1).astype(np.float32)
               if pts else np.zeros((n, 0, 2), np.float32))
     r = _bin(V, Pt)
     r.headers["X-Vars"] = json.dumps({"ids": ids, "points": pts})
@@ -719,12 +759,16 @@ def export_session(s: Session, opts: dict) -> dict:
     dec = int(opts.get("decimals", SETTINGS["export_decimals"]))
     virtual = opts.get("virtual", SETTINGS["export_virtual"])
     longt = opts.get("long", SETTINGS["export_long"])
+    ego = opts.get("ego", SETTINGS.get("export_ego"))
+    heat = opts.get("heatmap", SETTINGS.get("export_heatmap", True))
     out = s.out_dir
     out.mkdir(parents=True, exist_ok=True)
     stem = s.stem
     files = []
+    notes = []
     with s.lock:
         c = s.clean
+        Z = c.get("z")
         P = pr.likelihood_for_export(c["p"], c["s"], pol)
         extra = s.vars["points"] if virtual else {}
         ds = s.ds
@@ -733,27 +777,293 @@ def export_session(s: Session, opts: dict) -> dict:
             f = out / f"{base}_clean.analysis.h5"
             trackio.write_sleap_h5(f, ds, c["x"], c["y"], P)
             files.append(f)
+        elif fmt == "same" and ds.fmt in ("generic", "anipose"):
+            f = out / f"{stem}_clean.csv"
+            trackio.write_table_like(f, ds, c["x"], c["y"], P, Z, decimals=dec)
+            files.append(f)
+            if extra:
+                notes.append("New points (centroids) are not added to a table in its own layout: use the long table "
+                             "or the DeepLabCut format to have them in the file.")
+        elif fmt == "nwb" or (fmt == "same" and ds.fmt == "nwb"):
+            f = out / f"{stem}_clean.nwb"
+            trackio.write_nwb(f, ds, c["x"], c["y"], P, Z, fps=s.fps, video=s.video, size=s.size,
+                              skeleton=s.state.get("skeleton"), source=str(s.entry["path"]))
+            files.append(f)
         elif fmt in ("same", "dlc"):
             f = out / f"{stem}_clean.csv"
-            trackio.write_dlc_csv(f, ds, c["x"], c["y"], P, extra_points=extra, decimals=dec)
+            trackio.write_dlc_csv(f, ds, c["x"], c["y"], P, extra_points=extra, decimals=dec, z=Z)
             files.append(f)
         if fmt == "long" or longt:
             f = out / f"{stem}_clean_long.csv"
-            trackio.write_long_csv(f, ds, c["x"], c["y"], P, c["s"], s.time(), extra_points=extra, decimals=dec)
+            trackio.write_long_csv(f, ds, c["x"], c["y"], P, c["s"], s.time(), extra_points=extra, decimals=dec, z=Z)
             files.append(f)
         info = [i for i in s.vars["info"] if i["id"] in s.vars["values"]]
         if info:
             f = out / f"{stem}_variables.csv"
             _write_vars(f, s, info, dec)
             files.append(f)
+        zr = zone_results(s)
+        if zr["zones"]:
+            f = out / f"{stem}_zones.csv"
+            _write_zones(f, zr)
+            files.append(f)
+        if heat and s.ds.dims == 2:
+            try:
+                png = heatmap_image(s)
+                if png:
+                    f = out / f"{stem}_heatmap.png"
+                    f.write_bytes(png)
+                    files.append(f)
+            except (ValueError, KeyError) as exc:
+                notes.append(f"Heatmap not made: {exc}")
+        if ego:
+            try:
+                f = out / f"{stem}_egocentric.csv"
+                _write_ego(f, s, dec)
+                files.append(f)
+            except (ValueError, KeyError) as exc:
+                notes.append(f"Egocentric table not made: {exc}")
         rep = out / f"{stem}_report.md"
-        rep.write_text(report_text(s, list(files), opts, pol), encoding="utf-8")
+        rep.write_text(report_text(s, list(files), opts, pol, notes), encoding="utf-8")
         files.append(rep)
         recipe = out / f"{stem}_recipe.json"
         recipe.write_text(json.dumps(recipe_of(s), indent=1), encoding="utf-8")
         files.append(recipe)
         s.save_state()
-    return {"files": [str(f) for f in files], "folder": str(out)}
+    return {"files": [str(f) for f in files], "folder": str(out), "notes": notes}
+
+
+# ---------------------------------------------------------------------------- zones, heatmap, egocentric
+def _all_points(s: Session) -> dict:
+    """Every point by name (tracks, short body part names for one animal, new points): (x, y, z|None)."""
+    c = s.clean
+    Z = c.get("z")
+    pts = {}
+    for t, name in enumerate(s.tracks):
+        pts[name] = (c["x"][:, t], c["y"][:, t], Z[:, t] if Z is not None else None)
+        pts.setdefault(name.split("/")[-1], pts[name])
+    for k, v in s.vars["points"].items():
+        pts[k] = v
+    return pts
+
+
+def zone_results(s: Session) -> dict:
+    an = s.state.get("analysis") or {}
+    mf = int(an.get("min_frames") or 1)
+    out = []
+    for d in s.state.get("variables") or []:
+        if d.get("type") != "zone" or d["id"] not in s.vars["values"]:
+            continue
+        st = pr.zone_stats(s.vars["values"][d["id"]], s.fps, mf)
+        out.append({"id": d["id"], "name": d["name"], "point": (d.get("params") or {}).get("a"), **st})
+    return {"zones": out, "min_frames": mf, "unit": "s" if s.fps else "frames"}
+
+
+def _write_zones(path: Path, zr: dict):
+    import csv
+    u = zr["unit"]
+    cols = [("zone", "name"), ("point", "point"), (f"time_inside_{u}", "time_inside"), ("fraction_of_time", "fraction"),
+            ("entries", "entries"), ("visits", "visits"), ("starts_inside", "starts_inside"), (f"latency_first_inside_{u}", "latency"),
+            (f"latency_first_entry_{u}", "latency_entry"), (f"mean_visit_{u}", "mean_visit"), (f"longest_visit_{u}", "longest_visit"),
+            ("frames_inside", "frames_inside"), ("frames_with_position", "valid_frames")]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([c for c, _ in cols] + ["min_visit_frames"])
+        for z in zr["zones"]:
+            w.writerow([("" if z[k] is None else (f"{z[k]:.4f}" if isinstance(z[k], float) else z[k])) for _, k in cols] + [zr["min_frames"]])
+
+
+def _heat_point(s: Session, name=None):
+    an = s.state.get("analysis") or {}
+    name = name or an.get("heat_point")
+    pts = _all_points(s)
+    if not name or name not in pts:
+        name = next(iter(s.vars["points"]), None) or (s.tracks[0] if s.tracks else None)
+    if name is None:
+        raise ValueError("no point")
+    return name, pts[name]
+
+
+def heatmap_image(s: Session, name=None, bins=None, sigma=None) -> bytes | None:
+    an = s.state.get("analysis") or {}
+    name, (x, y, _) = _heat_point(s, name)
+    if s.size:
+        size = s.size
+    else:
+        e = _extent(x, y)
+        size = (max(1.0, e[2] + 10), max(1.0, e[3] + 10))
+    bg = video.background(s.video) if s.video else None
+    zones = [(d["name"], d.get("params") or {}) for d in s.state.get("variables") or [] if d.get("type") == "zone"]
+    return exports.heatmap_png(x, y, size, bg, bins=int(bins or an.get("heat_bins") or 64),
+                               sigma=float(sigma if sigma is not None else an.get("heat_sigma", 1.5)), zones=zones)
+
+
+def _ego_settings(s: Session):
+    e = (s.state.get("display") or {}).get("ego") or {}
+    o, h = e.get("origin"), e.get("heading")
+    pts = _all_points(s)
+    if not o or not h or o not in pts or h not in pts or o == h:
+        raise ValueError("choose the centre point and the head point (Display → Align to the animal)")
+    return o, h, pts
+
+
+def _write_ego(path: Path, s: Session, dec: int):
+    import csv
+    o, h, pts = _ego_settings(s)
+    names = [n for n in s.tracks] + list(s.vars["points"])
+    ego, ang = pr.egocentric({n: pts[n] for n in names + [o, h]}, o, h)
+    t = s.time()
+    fmt = lambda a: trackio._fmt_col(np.asarray(a, float), dec)  # noqa: E731
+    cols = [fmt(pts[o][0]), fmt(pts[o][1]), fmt(ang)]
+    head = ["origin_x_px", "origin_y_px", "heading_deg"]
+    for n in names:
+        head += [f"{n}_forward", f"{n}_left"]
+        cols += [fmt(ego[n][0]), fmt(ego[n][1])]
+    tt = trackio._fmt_col(t, 4) if t is not None else None
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["frame"] + (["time_s"] if tt is not None else []) + head)
+        for r in range(s.ds.n):
+            w.writerow([int(s.ds.frames[r])] + ([tt[r]] if tt is not None else []) + [c[r] for c in cols])
+
+
+@app.get("/api/zones/<sid>")
+def zones_route(sid):
+    s = session(sid)
+    with s.lock:
+        an = s.state.get("analysis") or {}
+        try:
+            hp = _heat_point(s)[0]
+        except ValueError:
+            hp = None
+        return jsonify(**zone_results(s), heat_point=hp, heat_bins=an.get("heat_bins", 64), heat_sigma=an.get("heat_sigma", 1.5),
+                       points=list(_all_points(s)))
+
+
+@app.get("/api/heatmap/<sid>")
+def heatmap_route(sid):
+    s = session(sid)
+    with s.lock:
+        png = heatmap_image(s, request.args.get("point") or None, request.args.get("bins"),
+                            float(request.args["sigma"]) if request.args.get("sigma") else None)
+    return Response(png or b"", mimetype="image/png", headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------------------- video with labels, frames for DeepLabCut
+RENDER = {"running": False, "done": 0, "total": 0, "result": None, "error": None, "cancel": False, "what": ""}
+
+
+def _start_job(what, fn):
+    if RENDER["running"]:
+        raise RuntimeError("TrackKit is already making a video or frames – wait until it is finished.")
+    RENDER.update(running=True, done=0, total=0, result=None, error=None, cancel=False, what=what)
+
+    def run():
+        try:
+            RENDER["result"] = fn()
+        except InterruptedError:
+            RENDER["error"] = "cancelled"
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            traceback.print_exc()
+            RENDER["error"] = str(exc)
+        finally:
+            RENDER["running"] = False
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _prog(k, total):
+    RENDER["done"], RENDER["total"] = k, total
+
+
+@app.post("/api/render/<sid>")
+def render_route(sid):
+    """A copy of the video with the points drawn on it (in the background). Body: start, end (rows), which
+    (clean|raw), size, trail, names, skeleton, scale, colors[], visible[]."""
+    s = session(sid)
+    if not s.video:
+        raise FileNotFoundError("A labelled video needs the raw video of this dataset.")
+    b = request.get_json(force=True) or {}
+    with s.lock:
+        n = s.ds.n
+        a0, a1 = max(0, int(b.get("start", 0))), min(n - 1, int(b.get("end", n - 1)))
+        if a1 < a0:
+            raise ValueError("The end frame is before the start frame.")
+        raw = b.get("which") == "raw"
+        X = (s.ds.x if raw else s.clean["x"]).copy(); Y = (s.ds.y if raw else s.clean["y"]).copy()
+        St = None if raw else s.clean["s"].copy()
+        vis = b.get("visible")
+        if vis is not None:
+            hide = [t for t in range(len(s.tracks)) if t not in set(vis)]
+            X[:, hide] = np.nan
+        if raw and b.get("hide_low"):
+            thr = float(SETTINGS.get("likelihood_threshold", 0.6))
+            with np.errstate(invalid="ignore"):
+                X[s.ds.p < thr] = np.nan
+        edges = s.edges() if b.get("skeleton", True) else []
+        extra = {k: (v[0], v[1]) for k, v in s.vars["points"].items()} if b.get("new_points", True) else {}
+        zones = [(d["name"], d.get("params") or {}) for d in s.state.get("variables") or []
+                 if d.get("type") == "zone"] if b.get("zones", True) else []
+        colors = b.get("colors") or ["#ffcf3f"] * len(s.tracks)
+        names = [t.split("/")[-1] for t in s.tracks]
+        frames = s.ds.frames.copy()
+        out = s.out_dir
+        out.mkdir(parents=True, exist_ok=True)
+        tag = "original" if raw else "clean"
+        f = out / f"{s.stem}_labeled_{tag}_{int(frames[a0])}-{int(frames[a1])}.mp4"
+        opts = {k: b.get(k) for k in ("size", "trail", "names", "scale", "speed", "dim")}
+        opts["fps"] = s.fps
+        rows = np.arange(a0, a1 + 1)
+        vpath = s.video
+
+    def job():
+        return exports.render_video(f, vpath, rows, frames, X, Y, St, colors, opts, edges=edges, names=names, extra=extra,
+                                    zones=zones, progress=_prog, cancelled=lambda: RENDER["cancel"])
+    _start_job("video", job)
+    return jsonify(started=True, frames=len(rows), path=str(f))
+
+
+@app.post("/api/dlcframes/<sid>")
+def dlcframes_route(sid):
+    """The frames where the tracking was worst, as images + CollectedData csv for DeepLabCut (in the background)."""
+    s = session(sid)
+    if not s.video:
+        raise FileNotFoundError("Extracting frames needs the raw video of this dataset.")
+    b = request.get_json(force=True) or {}
+    nfr = max(1, min(500, int(b.get("n", 20))))
+    gap = max(1, int(b.get("min_gap", 30)))
+    thr = float(b.get("threshold", SETTINGS.get("likelihood_threshold", 0.6)))
+    with s.lock:
+        q = pr.check(s.ds.x, s.ds.y, s.ds.p, s.tracks, thr=thr, edges=s.edges(), fps=s.fps)
+        a0, a1 = int(b.get("start", 0)), int(b.get("end", s.ds.n - 1))
+        rows = np.arange(max(0, a0), min(s.ds.n, a1 + 1))
+        chosen = pr.worst_frames(s.ds.x, s.ds.y, s.ds.p, thr, nfr, gap, q["perframe"], rows)
+        if not chosen:
+            raise ValueError("No frames with problems were found – nothing to label again.")
+        use_clean = b.get("prefill", "clean") == "clean"
+        X = (s.clean["x"] if use_clean else s.ds.x).copy(); Y = (s.clean["y"] if use_clean else s.ds.y).copy()
+        if b.get("prefill") == "none":
+            X[:] = np.nan; Y[:] = np.nan
+        ds, vpath, frames = s.ds, s.video, s.ds.frames.copy()
+        out = s.out_dir / "for_deeplabcut"
+    rlist = [r for r, _ in chosen]
+
+    def job():
+        res = exports.export_dlc_frames(out, vpath, rlist, frames, X, Y, ds, progress=_prog)
+        res["frames"] = [int(frames[r]) for r in rlist]
+        return res
+    _start_job("frames", job)
+    return jsonify(started=True, n=len(rlist), frames=[int(frames[r]) for r in rlist])
+
+
+@app.get("/api/job")
+def job_status():
+    return jsonify({k: RENDER[k] for k in ("running", "done", "total", "result", "error", "what")})
+
+
+@app.post("/api/job/cancel")
+def job_cancel():
+    RENDER["cancel"] = True
+    return jsonify(ok=True)
 
 
 def _write_vars(path: Path, s: Session, info, dec):
@@ -803,10 +1113,17 @@ def describe_step(st: dict) -> str:
             "A point counts as changed when it moved by more than 0.01 px."
     if t == "swap":
         return f"Identity swap: {p['a']} and {p['b']} exchanged in frames {p['start']}–{p['end']}."
+    if t == "kalman":
+        return (f"Kalman filter and Rauch–Tung–Striebel smoother (constant-velocity model, each coordinate separately): "
+                f"measurement noise {p['noise']} px (standard deviation), random acceleration {p['accel']} px/frame²"
+                + (", measurement noise divided by the likelihood (unsure points count less)" if p.get("use_p", True) else "")
+                + f". Gaps of up to {p['max_gap']} frames between valid points were filled with the smoothed estimate"
+                + (f"; points more than {p['gate']} standard deviations from the prediction were treated as wrong and replaced"
+                   if float(p.get("gate") or 0) > 0 else "") + ".")
     return t
 
 
-def report_text(s: Session, files, opts, pol) -> str:
+def report_text(s: Session, files, opts, pol, notes=None) -> str:
     ds, c = s.ds, s.clean
     L = [f"# TrackKit report – {s.stem}", "",
          f"- Source: `{s.entry['path']}` ({trackio.FORMAT_NAMES.get(ds.fmt, ds.fmt)})",
@@ -835,8 +1152,36 @@ def report_text(s: Session, files, opts, pol) -> str:
     L += ["", "## Files", ""] + [f"- `{Path(f).name}`" for f in files] + [
         f"- `{s.stem}_report.md` (this report)",
         f"- `{s.stem}_recipe.json` (the same cleaning and variables, to load in TrackKit for other files)"]
+    zr = zone_results(s)
+    if zr["zones"]:
+        u = zr["unit"]
+        L += ["", "## Zones", "",
+              f"An entry counts when the point stays inside for at least {zr['min_frames']} frame(s); absences shorter "
+              "than that do not end a visit.", "",
+              f"| zone | point | time inside ({u}) | % of time | entries | first time inside ({u}) | first entry ({u}) | mean visit ({u}) |",
+              "|---|---|---|---|---|---|---|---|"]
+        f_ = lambda v, k=2: "–" if v is None else (f"{v:.{k}f}" if isinstance(v, float) else str(v))  # noqa: E731
+        for z in zr["zones"]:
+            L.append(f"| {z['name']} | {z['point']} | {f_(z['time_inside'])} | {f_(z['fraction'] * 100 if z['fraction'] is not None else None, 1)} "
+                     f"| {z['entries']} | {f_(z['latency'])} | {f_(z['latency_entry'])} | {f_(z['mean_visit'])} |")
+    if any(Path(f).name.endswith("_egocentric.csv") for f in files):
+        o, h = ((s.state.get("display") or {}).get("ego") or {}).get("origin"), ((s.state.get("display") or {}).get("ego") or {}).get("heading")
+        L += ["", "## Egocentric coordinates", "",
+              f"`{s.stem}_egocentric.csv`: every point relative to the animal: origin at **{o}**, *forward* = the direction "
+              f"from {o} to **{h}**, *left* = 90° to the animal's left (pixels). heading_deg is the direction of the body "
+              "in the video (0° = to the right, 90° = up)."]
+    if any(Path(f).name.endswith("_heatmap.png") for f in files):
+        try:
+            hp = _heat_point(s)[0]
+        except ValueError:
+            hp = "?"
+        L += ["", "## Heatmap", "", f"`{s.stem}_heatmap.png`: where **{hp}** spent its time (share of frames per square, "
+              "smoothed), over the median picture of the video."]
+    if notes:
+        L += ["", "## Remarks", ""] + [f"- {n}" for n in notes]
     L += ["", "## Notes on the files", "",
-          "- Coordinates are in pixels of the original video (x to the right, y down, origin at the top-left corner).",
+          ("- Coordinates are in pixels of the original video (x to the right, y down, origin at the top-left corner)."
+           if s.ds.dims == 2 else "- 3D coordinates (x, y, z) in the units of the source file."),
           "- Empty cells = no position (missing in the original, or removed and not interpolated).",
           ("- Likelihood: original values were kept everywhere." if pol == "keep" else
            "- Likelihood: removed points have likelihood 0; interpolated and hand-corrected points have likelihood 1; "

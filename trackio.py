@@ -34,8 +34,16 @@ COCO17 = ["nose", "left_eye", "right_eye", "left_ear", "right_ear", "left_should
           "left_elbow", "right_elbow", "left_wrist", "right_wrist", "left_hip", "right_hip",
           "left_knee", "right_knee", "left_ankle", "right_ankle"]
 
+COCO17_SKELETON = [["left_ear", "left_eye"], ["right_ear", "right_eye"], ["left_eye", "nose"], ["right_eye", "nose"],
+                   ["left_shoulder", "right_shoulder"], ["left_shoulder", "left_elbow"], ["left_elbow", "left_wrist"],
+                   ["right_shoulder", "right_elbow"], ["right_elbow", "right_wrist"], ["left_shoulder", "left_hip"],
+                   ["right_shoulder", "right_hip"], ["left_hip", "right_hip"], ["left_hip", "left_knee"],
+                   ["left_knee", "left_ankle"], ["right_hip", "right_knee"], ["right_knee", "right_ankle"]]
+
 FORMAT_NAMES = {"dlc": "DeepLabCut", "dlc-ma": "DeepLabCut (multi-animal)", "sleap-h5": "SLEAP analysis .h5",
-                "sleap-csv": "SLEAP .csv", "yolo": "YOLO pose labels", "generic": "Table (.csv)"}
+                "sleap-csv": "SLEAP .csv", "yolo": "YOLO pose labels", "generic": "Table (.csv)",
+                "anipose": "Anipose 3D (.csv)", "dannce": "DANNCE 3D (.mat)", "facemap": "Facemap (.h5)",
+                "mmpose": "MMPose (.json)", "idtracker": "idtracker.ai", "trex": "TRex", "nwb": "NWB (ndx-pose)"}
 
 
 class ReadError(Exception):
@@ -55,7 +63,8 @@ class Dataset:
     scorer: str = ""
     skeleton: list = field(default_factory=list)       # [[bodypart, bodypart], ...]
     meta: dict = field(default_factory=dict)
-    notes: list = field(default_factory=list)          # remarks for the user (e.g. "z ignored")
+    notes: list = field(default_factory=list)          # remarks for the user
+    z: np.ndarray | None = None                        # 3D data (Anipose, DANNCE, DeepLabCut 3D): z, else None
 
     @property
     def n(self) -> int:
@@ -70,6 +79,10 @@ class Dataset:
     def track_parts(self, t: int) -> tuple:
         nb = len(self.bodyparts)
         return self.individuals[t // nb], self.bodyparts[t % nb]
+
+    @property
+    def dims(self) -> int:
+        return 3 if self.z is not None else 2
 
     @property
     def has_likelihood(self) -> bool:
@@ -146,6 +159,8 @@ def _dlc_from_columns(path, cols: list[tuple], values: np.ndarray, index, fmt_hi
     x = np.full((n, ni * nb), np.nan)
     y = np.full_like(x, np.nan)
     p = np.full_like(x, np.nan)
+    has_z = any(co == "z" for (_, _, co) in where)
+    z = np.full_like(x, np.nan) if has_z else None
     present = np.zeros(ni * nb, bool)
     notes = []
     for a, ind in enumerate(inds):
@@ -155,13 +170,13 @@ def _dlc_from_columns(path, cols: list[tuple], values: np.ndarray, index, fmt_hi
                 x[:, t] = values[:, where[(ind, bp, "x")]]
                 y[:, t] = values[:, where[(ind, bp, "y")]]
                 present[t] = True
+                if z is not None and (ind, bp, "z") in where:
+                    z[:, t] = values[:, where[(ind, bp, "z")]]
                 if (ind, bp, "likelihood") in where:
                     p[:, t] = values[:, where[(ind, bp, "likelihood")]]
-    if any(co == "z" for (_, _, co) in where):
-        notes.append("3D file: only x and y are used (z is ignored).")
     frames = _frames_from_index(index, n)
     ds = Dataset(path=Path(path), fmt="dlc-ma" if multi and ni > 1 else "dlc", individuals=inds if multi else [""],
-                 bodyparts=bps, x=x, y=y, p=p, frames=frames, scorer=scorer, notes=notes)
+                 bodyparts=bps, x=x, y=y, p=p, frames=frames, scorer=scorer, notes=notes, z=z)
     ds.meta["multi"] = multi
     ds.meta["present"] = present.tolist()
     return ds
@@ -405,24 +420,23 @@ def read_yolo(folder: Path, stem: str, size=None) -> Dataset:
     if maxi > 1:
         ds.notes.append("YOLO detections have no identities: instances are ordered by confidence in each frame.")
     if k == 17:
-        ds.skeleton = [["left_ear", "left_eye"], ["right_ear", "right_eye"], ["left_eye", "nose"], ["right_eye", "nose"],
-                       ["left_shoulder", "right_shoulder"], ["left_shoulder", "left_elbow"], ["left_elbow", "left_wrist"],
-                       ["right_shoulder", "right_elbow"], ["right_elbow", "right_wrist"], ["left_shoulder", "left_hip"],
-                       ["right_shoulder", "right_hip"], ["left_hip", "right_hip"], ["left_hip", "left_knee"],
-                       ["left_knee", "left_ankle"], ["right_hip", "right_knee"], ["right_knee", "right_ankle"]]
+        ds.skeleton = COCO17_SKELETON
     return ds
 
 
-# ============================================================================ generic table
-_XY = re.compile(r"^(.*?)[\s_.:-]*(x|y)$", re.I)
+# ============================================================================ generic table (also Anipose 3D)
+_XY = re.compile(r"^(.*?)[\s_.:-]*(x|y|z)$", re.I)
 _P = re.compile(r"^(.*?)[\s_.:-]*(likelihood|score|conf|confidence|prob|probability|p)$", re.I)
-_FRAME = {"frame", "frames", "frame_idx", "frame_index", "frameindex", "index", "frame_number", "frame_no", ""}
+_FRAME = {"frame", "frames", "frame_idx", "frame_index", "frameindex", "index", "frame_number", "frame_no", "fnum", ""}
+_ANIPOSE_SKIP = re.compile(r"^(M_\d\d|center_\d)$")
 
 
 def generic_columns(hdr: list[str]):
     low = [h.strip() for h in hdr]
     parts = {}
     for j, h in enumerate(low):
+        if _ANIPOSE_SKIP.match(h):
+            continue
         m = _XY.match(h)
         if m:
             parts.setdefault(m.group(1).rstrip(" _.:-") or "point", {})[m.group(2).lower()] = j
@@ -435,6 +449,11 @@ def generic_columns(hdr: list[str]):
     parts = {b: d for b, d in parts.items() if "x" in d and "y" in d}
     fcol = next((j for j, h in enumerate(low) if h.lower() in _FRAME), None)
     return parts, fcol
+
+
+def _is_anipose(hdr) -> bool:
+    low = {h.strip() for h in hdr}
+    return any(h.endswith("_z") for h in low) and (any(h.endswith("_ncams") or h.endswith("_error") for h in low) or "fnum" in low)
 
 
 def read_generic(path: Path) -> Dataset:
@@ -452,13 +471,557 @@ def read_generic(path: Path) -> Dataset:
     col = {j: vals[:, i] for i, j in enumerate(used)}
     bps = list(parts)
     n = len(body)
-    x = np.column_stack([col[parts[b]["x"]] for b in bps]) if n else np.zeros((0, len(bps)))
-    y = np.column_stack([col[parts[b]["y"]] for b in bps]) if n else np.zeros((0, len(bps)))
-    p = np.column_stack([col[parts[b]["p"]] if "p" in parts[b] else np.full(n, np.nan) for b in bps]) if n else np.zeros((0, len(bps)))
+
+    def stack(k, fill=np.nan):
+        if not n:
+            return np.zeros((0, len(bps)))
+        return np.column_stack([col[parts[b][k]] if k in parts[b] else np.full(n, fill) for b in bps])
+    x, y, p = stack("x"), stack("y"), stack("p")
+    has_z = all("z" in parts[b] for b in bps)
+    z = stack("z") if has_z else None
     frames = _frames_from_index(col[fcol], n) if fcol is not None and n else np.arange(n)
-    ds = Dataset(path=Path(path), fmt="generic", individuals=[""], bodyparts=bps, x=x, y=y, p=p, frames=frames)
-    ds.meta.update(columns=hdr)
+    anipose = _is_anipose(hdr)
+    ds = Dataset(path=Path(path), fmt="anipose" if anipose else "generic", individuals=[""], bodyparts=bps, x=x, y=y, p=p,
+                 frames=frames, z=z, scorer="Anipose" if anipose else "")
+    ds.meta.update(columns=hdr, parts=parts)
+    if anipose:
+        ds.notes.append("Anipose 3D data: the points are shown in 3D space (choose the view: top x–y, side x–z or y–z). "
+                        "The 'score' column is used as likelihood.")
+        ds.meta["coord_unit"] = "mm"
     return ds
+
+
+# ============================================================================ DANNCE (3D, .mat)
+def _loadmat(path: Path) -> dict:
+    """MATLAB file: v5 with scipy, v7.3 (HDF5) with h5py. Only numeric arrays are kept."""
+    try:
+        from scipy.io import loadmat
+        d = loadmat(str(path), squeeze_me=False)
+        return {k: np.asarray(v) for k, v in d.items() if not k.startswith("__") and isinstance(v, np.ndarray)
+                and v.dtype.kind in "fiub"}
+    except NotImplementedError:                       # v7.3
+        import h5py
+        out = {}
+        with h5py.File(path, "r") as f:
+            for k, v in f.items():
+                if isinstance(v, h5py.Dataset) and v.dtype.kind in "fiub":
+                    out[k] = np.asarray(v[()]).T          # MATLAB stores column-major
+        return out
+
+
+def read_dannce(path: Path) -> Dataset:
+    d = _loadmat(path)
+    pred = d.get("pred")
+    if pred is None or pred.ndim != 3:
+        raise ReadError("Not a DANNCE prediction file (no 'pred' array).")
+    if pred.shape[1] != 3 and pred.shape[2] == 3:
+        pred = np.transpose(pred, (0, 2, 1))                  # -> frames, 3, joints
+    if pred.shape[1] != 3:
+        raise ReadError(f"Unexpected shape of 'pred' {pred.shape} in the DANNCE file.")
+    n, _, k = pred.shape
+    pm = d.get("p_max")
+    p = np.asarray(pm, dtype=float).reshape(n, k) if pm is not None and pm.size == n * k else np.full((n, k), np.nan)
+    sid = d.get("sampleID")
+    frames = np.arange(n, dtype=np.int64)
+    if sid is not None and sid.size == n:
+        f = np.asarray(sid, dtype=float).ravel()
+        if np.isfinite(f).all() and (np.diff(f) > 0).all():
+            frames = f.astype(np.int64)
+    names, edges = _dannce_names(path, k)
+    ds = Dataset(path=Path(path), fmt="dannce", individuals=[""], bodyparts=names, x=pred[:, 0, :].astype(float),
+                 y=pred[:, 1, :].astype(float), z=pred[:, 2, :].astype(float), p=p, frames=frames, scorer="DANNCE",
+                 skeleton=edges)
+    ds.meta["coord_unit"] = "mm"
+    ds.notes.append("DANNCE 3D data: the points are shown in 3D space (choose the view: top x–y, side x–z or y–z)."
+                    + ("" if names[0] != "joint_0" else " Joint names are not stored in the file: put a skeleton .mat "
+                       "(with joint_names and joints_idx) next to it to get them."))
+    if pm is not None:
+        ds.notes.append("'p_max' (the network's peak confidence) is used as likelihood – its scale differs from DeepLabCut's.")
+    return ds
+
+
+def _dannce_names(path: Path, k: int):
+    """Joint names and edges from a DANNCE / Label3D skeleton .mat next to the file (or one folder up)."""
+    for d in (path.parent, path.parent.parent):
+        for f in sorted(d.glob("*.mat")):
+            if f == path or f.stat().st_size > 2_000_000:
+                continue
+            try:
+                from scipy.io import loadmat
+                m = loadmat(str(f), squeeze_me=True)
+            except Exception:  # noqa: BLE001
+                continue
+            jn = m.get("joint_names")
+            if jn is None or len(np.atleast_1d(jn)) != k:
+                continue
+            names = [str(np.asarray(j).squeeze()) for j in np.atleast_1d(jn)]
+            edges = []
+            ji = m.get("joints_idx")
+            if ji is not None:
+                for a, b in np.atleast_2d(ji):
+                    if 1 <= int(a) <= k and 1 <= int(b) <= k:
+                        edges.append([names[int(a) - 1], names[int(b) - 1]])
+            return names, edges
+    return [f"joint_{i}" for i in range(k)], []
+
+
+# ============================================================================ Facemap
+def read_facemap(path: Path) -> Dataset:
+    """Facemap keypoints: <video>_FacemapPose.h5 with groups Facemap/<bodypart>/{x, y, likelihood}."""
+    import h5py
+    with h5py.File(path, "r") as f:
+        if "Facemap" not in f:
+            raise ReadError("Not a Facemap pose file (no 'Facemap' group).")
+        g = f["Facemap"]
+        bps = [b for b in g.keys() if isinstance(g[b], h5py.Group) and "x" in g[b] and "y" in g[b]]
+        if not bps:
+            raise ReadError("The Facemap file contains no keypoints.")
+        cols = {b: (np.asarray(g[b]["x"][()], float), np.asarray(g[b]["y"][()], float),
+                    np.asarray(g[b]["likelihood"][()], float) if "likelihood" in g[b] else None) for b in bps}
+    # Facemap's own order of the face keypoints when they are all there
+    order = ["eye(back)", "eye(bottom)", "eye(front)", "eye(top)", "lowerlip", "mouth", "nose(bottom)", "nose(r)",
+             "nose(tip)", "nose(top)", "nosebridge", "paw", "whisker(I)", "whisker(III)", "whisker(II)"]
+    bps.sort(key=lambda b: order.index(b) if b in order else len(order))
+    n = max(len(v[0]) for v in cols.values())
+    x = np.full((n, len(bps)), np.nan); y = np.full_like(x, np.nan); p = np.full_like(x, np.nan)
+    for j, b in enumerate(bps):
+        cx, cy, cp = cols[b]
+        x[:len(cx), j] = cx; y[:len(cy), j] = cy
+        if cp is not None:
+            p[:len(cp), j] = cp
+    ds = Dataset(path=Path(path), fmt="facemap", individuals=[""], bodyparts=bps, x=x, y=y, p=p,
+                 frames=np.arange(n, dtype=np.int64), scorer="Facemap")
+    have = set(bps)
+    ds.skeleton = [e for e in [["eye(back)", "eye(top)"], ["eye(top)", "eye(front)"], ["eye(front)", "eye(bottom)"],
+                               ["eye(bottom)", "eye(back)"], ["nose(tip)", "nose(top)"], ["nose(tip)", "nose(bottom)"],
+                               ["nose(top)", "nosebridge"], ["nose(tip)", "nose(r)"], ["mouth", "lowerlip"]]
+                   if e[0] in have and e[1] in have]
+    return ds
+
+
+# ============================================================================ MMPose
+def read_mmpose(path: Path) -> Dataset:
+    """MMPose inferencer output for a video (pred_out_dir): [{"frame_id": i, "instances": [{"keypoints": [[x, y], …],
+    "keypoint_scores": […], "bbox_score": …}, …]}, …] – or one image's list of instances."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReadError(f"Could not read the MMPose .json ({exc}).") from exc
+    names = None
+    if isinstance(data, dict):                             # older demo scripts: {"meta_info": …, "instance_info": […]}
+        mi = data.get("meta_info") or {}
+        kid = mi.get("keypoint_id2name")
+        if isinstance(kid, dict):
+            names = [kid[str(i)] if str(i) in kid else kid.get(i, f"kp{i}") for i in range(len(kid))]
+        data = data.get("instance_info") or []
+    if not isinstance(data, list) or not data:
+        raise ReadError("The MMPose file contains no predictions.")
+    if isinstance(data[0], dict) and "keypoints" in data[0]:  # a single image
+        data = [{"frame_id": 0, "instances": data}]
+    fr = [int(d.get("frame_id", i)) for i, d in enumerate(data)]
+    k = 0
+    maxi = 1
+    ndim = 2
+    for d in data:
+        inst = d.get("instances") or []
+        maxi = max(maxi, len(inst))
+        for it in inst:
+            kp = it.get("keypoints") or []
+            if kp:
+                k = max(k, len(kp)); ndim = max(ndim, len(kp[0]))
+    if not k:
+        raise ReadError("The MMPose file contains no keypoints.")
+    off = min(fr)
+    nf = max(fr) - off + 1
+    if names is None or len(names) != k:
+        names = COCO17 if k == 17 else [f"kp{i}" for i in range(k)]
+    inds = [f"instance_{i}" for i in range(maxi)] if maxi > 1 else [""]
+    x = np.full((nf, len(inds) * k), np.nan); y = np.full_like(x, np.nan); p = np.full_like(x, np.nan)
+    z = np.full_like(x, np.nan) if ndim == 3 else None
+    for f0, d in zip(fr, data):
+        r = f0 - off
+        inst = sorted(d.get("instances") or [], key=lambda it: -float(it.get("bbox_score") or np.mean(it.get("keypoint_scores") or [0])))
+        for a, it in enumerate(inst):
+            kp = np.asarray(it.get("keypoints") or [], dtype=float)
+            if kp.ndim != 2 or not len(kp):
+                continue
+            x[r, a * k:a * k + len(kp)] = kp[:, 0]; y[r, a * k:a * k + len(kp)] = kp[:, 1]
+            if z is not None and kp.shape[1] > 2:
+                z[r, a * k:a * k + len(kp)] = kp[:, 2]
+            sc = it.get("keypoint_scores")
+            if sc:
+                p[r, a * k:a * k + len(sc)] = np.asarray(sc, dtype=float).ravel()[:k]
+    ds = Dataset(path=Path(path), fmt="mmpose", individuals=inds, bodyparts=names, x=x, y=y, p=p, z=z,
+                 frames=np.arange(off, off + nf, dtype=np.int64), scorer="MMPose")
+    if k == 17:
+        ds.skeleton = COCO17_SKELETON
+    if maxi > 1:
+        ds.notes.append("MMPose detections have no identities: instances are ordered by confidence in each frame.")
+    if z is not None:
+        ds.notes.append("MMPose 3D keypoints: the points are shown in 3D space (choose the view).")
+    return ds
+
+
+# ============================================================================ idtracker.ai and TRex (one point per animal)
+def read_idtracker(path: Path) -> Dataset:
+    """idtracker.ai trajectories: trajectories.h5 / .npy (dict) / trajectories.csv (time, x1, y1, x2, y2…)
+    / trajectories_tidy.csv (frame, time, individual, x, y, probability). Positions in pixels."""
+    path = Path(path)
+    ext = path.suffix.lower()
+    attrs = {}
+    prob = None
+    if ext in (".h5", ".hdf5"):
+        import h5py
+        with h5py.File(path, "r") as f:
+            if "trajectories" not in f:
+                raise ReadError("Not an idtracker.ai trajectories file.")
+            tr = np.asarray(f["trajectories"][()], float)
+            if "id_probabilities" in f:
+                prob = np.asarray(f["id_probabilities"][()], float)
+            for k, v in f.attrs.items():
+                attrs[k] = v
+    elif ext == ".npy":
+        d = _load_npy_dict(path)
+        tr = np.asarray(d["trajectories"], float)
+        prob = np.asarray(d["id_probabilities"], float) if d.get("id_probabilities") is not None else None
+        attrs = {k: v for k, v in d.items() if k not in ("trajectories", "id_probabilities")}
+    else:
+        lines = _read_lines(path)
+        hdr = [h.strip() for h in _split(lines[0])]
+        body = [l for l in lines[1:] if l.strip()]
+        if "individual" in hdr and "x" in hdr:             # tidy
+            rows = [r for r in csv.reader(body)]
+            fi, ii, xi, yi = hdr.index("frame"), hdr.index("individual"), hdr.index("x"), hdr.index("y")
+            pi = hdr.index("probability") if "probability" in hdr else None
+            ids = sorted({r[ii] for r in rows}, key=lambda s: (len(s), s))
+            nf = max(int(float(r[fi])) for r in rows) + 1
+            tr = np.full((nf, len(ids), 2), np.nan)
+            prob = np.full((nf, len(ids)), np.nan)
+            for r in rows:
+                f0, a = int(float(r[fi])), ids.index(r[ii])
+                tr[f0, a] = [_num(r[xi]), _num(r[yi])]
+                if pi is not None:
+                    prob[f0, a] = _num(r[pi])
+            attrs["identities_labels"] = ids
+        else:
+            xs = [(int(m.group(1)), j) for j, h in enumerate(hdr) if (m := re.match(r"^x(\d+)$", h))]
+            ys = {int(m.group(1)): j for j, h in enumerate(hdr) if (m := re.match(r"^y(\d+)$", h))}
+            xs = [(a, j) for a, j in sorted(xs) if a in ys]
+            if not xs:
+                raise ReadError("No x1, y1, … columns found.")
+            used = [j for _, j in xs] + [ys[a] for a, _ in xs]
+            vals = _num_block(body, usecols=used)
+            na = len(xs)
+            tr = np.stack([vals[:, :na], vals[:, na:]], axis=2)
+            pf = path.parent / "id_probabilities.csv"
+            if pf.exists():
+                try:
+                    pl = [l for l in _read_lines(pf)[1:] if l.strip()]
+                    pv = _num_block(pl, usecols=range(1, na + 1))
+                    if pv.shape == (tr.shape[0], na):
+                        prob = pv
+                except ReadError:
+                    pass
+            aj = path.parent / "attributes.json"
+            if aj.exists():
+                try:
+                    attrs = json.loads(aj.read_text(encoding="utf-8"))
+                except ValueError:
+                    pass
+    if tr.ndim != 3 or tr.shape[2] != 2:
+        raise ReadError(f"Unexpected shape of the trajectories {tr.shape}.")
+    nf, na, _ = tr.shape
+    if prob is not None:
+        prob = prob.reshape(nf, -1)[:, :na] if prob.size >= nf * na else None
+    labels = attrs.get("identities_labels")
+    try:
+        labels = [str(l.decode() if isinstance(l, bytes) else l) for l in labels] if labels is not None else None
+    except TypeError:
+        labels = None
+    inds = [f"id{l}" if str(l).isdigit() else str(l) for l in labels] if labels and len(labels) == na else \
+        [f"id{i + 1}" for i in range(na)]
+    if na == 1:
+        inds = [""]
+    ds = Dataset(path=path, fmt="idtracker", individuals=inds, bodyparts=["centroid"], x=tr[:, :, 0].copy(),
+                 y=tr[:, :, 1].copy(), p=prob.copy() if prob is not None else np.full((nf, na), np.nan),
+                 frames=np.arange(nf, dtype=np.int64), scorer="idtracker.ai")
+    fps = attrs.get("frames_per_second")
+    try:
+        ds.meta["fps"] = float(np.asarray(fps).ravel()[0]) if fps is not None else None
+    except (TypeError, ValueError, IndexError):
+        pass
+    vp = attrs.get("video_paths")
+    if vp is not None:
+        try:
+            v0 = np.asarray(vp).ravel()[0]
+            ds.meta["video_path"] = v0.decode() if isinstance(v0, bytes) else str(v0)
+        except IndexError:
+            pass
+    ds.notes.append("idtracker.ai tracks one point per animal (its centre). The likelihood is the identity probability.")
+    return ds
+
+
+class _NpyUnpickler(pickle.Unpickler):
+    """idtracker.ai's trajectories.npy is a pickled dict of numpy arrays: allow numpy arrays and plain types only."""
+    OK = {("numpy.core.multiarray", "_reconstruct"), ("numpy._core.multiarray", "_reconstruct"), ("numpy", "ndarray"),
+          ("numpy", "dtype"), ("numpy.core.multiarray", "scalar"), ("numpy._core.multiarray", "scalar"),
+          ("builtins", "dict"), ("builtins", "list"), ("builtins", "tuple"), ("builtins", "set"),
+          ("collections", "OrderedDict"), ("pathlib", "PosixPath"), ("pathlib", "WindowsPath"), ("pathlib", "Path"),
+          ("pathlib._local", "PosixPath"), ("pathlib._local", "WindowsPath"), ("_codecs", "encode")}
+
+    def find_class(self, module, name):
+        if (module, name) in self.OK:
+            return super().find_class(module, name)
+        raise ReadError(f"Unexpected content in the .npy file ({module}.{name}).")
+
+
+def _load_npy_dict(path: Path) -> dict:
+    with open(path, "rb") as f:
+        version = np.lib.format.read_magic(f)
+        shape, _, dtype = (np.lib.format.read_array_header_1_0(f) if version == (1, 0)
+                           else np.lib.format.read_array_header_2_0(f))
+        if dtype != np.dtype(object):
+            raise ReadError("This .npy file is not an idtracker.ai trajectories dictionary.")
+        obj = _NpyUnpickler(f, encoding="latin1").load()
+    if isinstance(obj, np.ndarray) and obj.shape == ():
+        obj = obj.item()
+    if not isinstance(obj, dict) or "trajectories" not in obj:
+        raise ReadError("This .npy file is not an idtracker.ai trajectories dictionary.")
+    return obj
+
+
+_TREX_NAME = re.compile(r"^(.*)_([A-Za-z]+)(\d+)\.(npz|csv)$")
+
+
+def trex_groups(folder: Path) -> dict:
+    """{(video stem, prefix): [(id, file), …]} for TRex exports (<video>_fish0.npz, <video>_fish1.npz…)."""
+    out = {}
+    try:
+        for e in os.scandir(folder):
+            m = _TREX_NAME.match(e.name)
+            if m and e.is_file():
+                out.setdefault((m.group(1), m.group(2), m.group(4)), []).append((int(m.group(3)), e.name))
+    except OSError:
+        pass
+    return out
+
+
+def _is_trex_npz(path: Path) -> bool:
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            return "X" in z.files and "Y" in z.files and "frame" in z.files
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_trex_csv(path: Path) -> bool:
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            h = [c.strip() for c in next(csv.reader([f.readline()]))]
+        return "X" in h and "Y" in h and "frame" in h
+    except (OSError, StopIteration):
+        return False
+
+
+def read_trex(folder: Path, stem: str, prefix: str = "fish", ext: str = "npz") -> Dataset:
+    """TRex: one file per individual. X/Y are the head (or centre) position; TRex writes them in cm when
+    cm_per_pixel is known – they are turned back into pixels with it. Missing = infinity."""
+    files = sorted(trex_groups(folder).get((stem, prefix, ext), []))
+    if not files:
+        raise ReadError("No TRex files found.")
+    per, cmpp = [], None
+    for ident_, name in files:
+        f = folder / name
+        if ext == "npz":
+            with np.load(f, allow_pickle=False) as z:
+                d = {k: np.asarray(z[k]) for k in z.files if z[k].ndim <= 1}
+        else:
+            lines = _read_lines(f)
+            hdr = [h.strip() for h in _split(lines[0])]
+            body = [l for l in lines[1:] if l.strip()]
+            want = [j for j, h in enumerate(hdr) if h in ("X", "Y", "X#wcentroid", "Y#wcentroid", "frame", "missing", "cm_per_pixel")]
+            v = _num_block([l.replace("inf", "nan") for l in body], usecols=want)
+            d = {hdr[j]: v[:, i] for i, j in enumerate(want)}
+        if "cm_per_pixel" in d and np.size(d["cm_per_pixel"]):
+            c = float(np.ravel(d["cm_per_pixel"])[0])
+            if c > 0:
+                cmpp = c
+        per.append((ident_, d))
+    allf = np.concatenate([np.asarray(d["frame"], float) for _, d in per])
+    allf = allf[np.isfinite(allf)]
+    f0, f1 = int(allf.min()), int(allf.max())
+    nf = f1 - f0 + 1
+    use_c = all("X#wcentroid" in d for _, d in per)
+    bps = ["head", "centroid"] if use_c else ["head"]
+    na = len(per)
+    x = np.full((nf, na * len(bps)), np.nan); y = np.full_like(x, np.nan)
+    for a, (_, d) in enumerate(per):
+        fr = np.asarray(d["frame"], float)
+        ok = np.isfinite(fr)
+        r = fr[ok].astype(int) - f0
+        for b, (kx, ky) in enumerate([("X", "Y"), ("X#wcentroid", "Y#wcentroid")][:len(bps)]):
+            vx, vy = np.asarray(d[kx], float)[ok], np.asarray(d[ky], float)[ok]
+            vx[~np.isfinite(vx)] = np.nan; vy[~np.isfinite(vy)] = np.nan
+            if "missing" in d:
+                miss = np.asarray(d["missing"], float)[ok] > 0
+                vx[miss] = np.nan; vy[miss] = np.nan
+            if cmpp:
+                vx, vy = vx / cmpp, vy / cmpp
+            x[r, a * len(bps) + b] = vx; y[r, a * len(bps) + b] = vy
+    inds = [f"{prefix}{i}" for i, _ in per] if na > 1 else [""]
+    ds = Dataset(path=folder / f"{stem}_{prefix}*.{ext}", fmt="trex", individuals=inds, bodyparts=bps, x=x, y=y,
+                 p=np.full_like(x, np.nan), frames=np.arange(f0, f0 + nf, dtype=np.int64), scorer="TRex",
+                 skeleton=[["centroid", "head"]] if use_c else [])
+    ds.meta.update(stem=stem, folder=str(folder), prefix=prefix, ext=ext, cm_per_pixel=cmpp)
+    ds.notes.append("TRex tracks the head and the centre of each animal." +
+                    (f" Positions were in cm and are shown in pixels (cm_per_pixel {cmpp:g})." if cmpp else
+                     " The files don't say cm_per_pixel: positions are used as they are."))
+    return ds
+
+
+def _num(s) -> float:
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return np.nan
+
+
+# ============================================================================ NWB (ndx-pose)
+def read_nwb(path: Path) -> Dataset:
+    """NWB file with the ndx-pose extension: every PoseEstimation is one animal, every PoseEstimationSeries a point."""
+    import h5py
+    groups = []
+    with h5py.File(path, "r") as f:
+        def visit(name, obj):
+            if isinstance(obj, h5py.Group) and _txt(obj.attrs.get("neurodata_type", "")) == "PoseEstimation":
+                groups.append(name)
+        f.visititems(visit)
+        if not groups:
+            raise ReadError("This NWB file has no pose estimation data (ndx-pose).")
+        animals = []
+        for gname in groups:
+            g = f[gname]
+            series = {}
+            for k, v in g.items():
+                if isinstance(v, h5py.Group) and _txt(v.attrs.get("neurodata_type", "")) == "PoseEstimationSeries":
+                    data = np.asarray(v["data"][()], float)
+                    conv = float(v["data"].attrs.get("conversion", 1.0))
+                    conf = np.asarray(v["confidence"][()], float) if "confidence" in v else None
+                    if "timestamps" in v:
+                        ts = np.asarray(v["timestamps"][()], float)
+                        rate = None
+                    else:
+                        st = v["starting_time"]
+                        rate = float(st.attrs.get("rate", 0)) or None
+                        ts = float(st[()]) + np.arange(len(data)) / (rate or 1)
+                    series[k] = (data * conv, conf, ts, rate, _txt(v["data"].attrs.get("unit", "")))
+            sk_nodes, sk_edges = [], []
+            skg = g.get("skeleton") if "skeleton" in g else None
+            if skg is None and "nodes" in g:
+                skg = g
+            if skg is not None and "nodes" in skg:
+                sk_nodes = [_txt(n) for n in skg["nodes"][()]]
+                if "edges" in skg:
+                    sk_edges = [[sk_nodes[int(a)], sk_nodes[int(b)]] for a, b in np.asarray(skg["edges"][()])
+                                if int(a) < len(sk_nodes) and int(b) < len(sk_nodes)]
+            vids = [_txt(v) for v in g["original_videos"][()]] if "original_videos" in g else []
+            dims = np.asarray(g["dimensions"][()]).ravel().tolist() if "dimensions" in g else []
+            scorer = _txt(g["scorer"][()]) if "scorer" in g else ""
+            subj = gname.split("/")[-1]
+            subj = subj[len("PoseEstimation_"):] if subj.startswith("PoseEstimation_") and len(subj) > 15 else subj
+            animals.append((subj, series, sk_nodes, sk_edges, vids, dims, scorer))
+    bps = []
+    for _, series, nodes, *_ in animals:
+        order = [n for n in nodes if n in series] + [k for k in series if k not in nodes]
+        for b in order:
+            if b not in bps:
+                bps.append(b)
+    # common time base: frames from the rate, or from the timestamps and their usual step
+    any_s = next(iter(animals[0][1].values()))
+    rate = any_s[3]
+    allts = np.concatenate([s[2] for a in animals for s in a[1].values()])
+    if not rate:
+        d = np.diff(np.unique(allts))
+        rate = 1.0 / float(np.median(d)) if len(d) else 1.0
+    t0 = float(allts.min())
+    nf = int(round((allts.max() - t0) * rate)) + 1
+    na, nb = len(animals), len(bps)
+    ndim = max(s[0].shape[1] if s[0].ndim == 2 else 1 for a in animals for s in a[1].values())
+    x = np.full((nf, na * nb), np.nan); y = np.full_like(x, np.nan); p = np.full_like(x, np.nan)
+    z = np.full_like(x, np.nan) if ndim == 3 else None
+    for a, (_, series, *_r) in enumerate(animals):
+        for b, bp in enumerate(bps):
+            if bp not in series:
+                continue
+            data, conf, ts, _, _ = series[bp]
+            r = np.clip(np.round((ts - t0) * rate).astype(int), 0, nf - 1)
+            t = a * nb + b
+            x[r, t] = data[:, 0]; y[r, t] = data[:, 1]
+            if z is not None and data.shape[1] > 2:
+                z[r, t] = data[:, 2]
+            if conf is not None and len(conf) == len(r):
+                p[r, t] = conf
+    names = [a[0] for a in animals]
+    if na > 1 and len(set(names)) == 1:
+        names = [f"animal{i + 1}" for i in range(na)]
+    ds = Dataset(path=Path(path), fmt="nwb", individuals=names if na > 1 else [""], bodyparts=bps, x=x, y=y, p=p, z=z,
+                 frames=np.arange(nf, dtype=np.int64), scorer=animals[0][6] or "NWB", skeleton=animals[0][3])
+    ds.meta.update(fps=rate, t0=t0, videos=animals[0][4], unit=any_s[4])
+    if any_s[4] and any_s[4].lower() not in ("pixels", "pixel", "px"):
+        ds.meta["coord_unit"] = any_s[4]
+    return ds
+
+
+def write_nwb(path: Path, ds: Dataset, x, y, p, z=None, fps=None, video=None, size=None, skeleton=None, source=""):
+    """An NWB file with the cleaned data (ndx-pose): one PoseEstimation per animal, one series per body part.
+    Needs the pynwb and ndx-pose packages."""
+    try:
+        from datetime import datetime, timezone
+        import uuid as _uuid
+        from pynwb import NWBFile, NWBHDF5IO
+        from ndx_pose import PoseEstimation, PoseEstimationSeries, Skeleton, Skeletons
+    except ImportError as exc:
+        raise ReadError("Saving as NWB needs the packages pynwb and ndx-pose. Restart TrackKit with start.command / "
+                        "start.bat to install them, or run: pip install pynwb ndx-pose") from exc
+    nwb = NWBFile(session_description=f"Pose tracking cleaned with TrackKit ({ds.path.name})",
+                  identifier=str(_uuid.uuid4()), session_start_time=datetime.now(timezone.utc),
+                  source_script="TrackKit", source_script_file_name=source or "TrackKit")
+    beh = nwb.create_processing_module(name="behavior", description="pose estimation (cleaned with TrackKit)")
+    nb = len(ds.bodyparts)
+    sk_edges = np.array([[ds.bodyparts.index(a), ds.bodyparts.index(b)] for a, b in (skeleton or [])
+                         if a in ds.bodyparts and b in ds.bodyparts], dtype="uint8").reshape(-1, 2)
+    skel = Skeleton(name="skeleton", nodes=list(ds.bodyparts), edges=sk_edges)
+    beh.add(Skeletons(skeletons=[skel]))
+    rate = float(fps) if fps else 30.0
+    unit = ds.meta.get("coord_unit") or "pixels"
+    t0 = float(ds.frames[0]) / rate
+    for a, ind in enumerate(ds.individuals):
+        series = []
+        for b, bp in enumerate(ds.bodyparts):
+            t = a * nb + b
+            cols = [x[:, t], y[:, t]] + ([z[:, t]] if z is not None else [])
+            conf = np.where(np.isfinite(p[:, t]), p[:, t], np.nan)
+            kw = dict(name=bp, data=np.column_stack(cols), unit=unit,
+                      reference_frame="(0, 0) is the top-left corner of the video; x to the right, y down" if z is None
+                      else "3D coordinates as in the source file",
+                      confidence=conf, confidence_definition="tracker likelihood; 0 = removed by cleaning, 1 = filled")
+            if np.array_equal(ds.frames, np.arange(ds.frames[0], ds.frames[0] + ds.n)):
+                kw.update(rate=rate, starting_time=t0)
+            else:
+                kw.update(timestamps=ds.frames / rate)
+            series.append(PoseEstimationSeries(**kw))
+        pe_kw = dict(name=f"PoseEstimation_{ind}" if ind else "PoseEstimation", pose_estimation_series=series,
+                     description="Cleaned with TrackKit: see the report for every change.", scorer=ds.scorer or "",
+                     source_software=FORMAT_NAMES.get(ds.fmt, ds.fmt), skeleton=skel)
+        if video:
+            pe_kw["original_videos"] = [str(video)]
+            if size:
+                pe_kw["dimensions"] = np.array([[int(size[0]), int(size[1])]], dtype="uint16")
+        beh.add(PoseEstimation(**pe_kw))
+    tmp = path.with_suffix(".partial.nwb")
+    with NWBHDF5IO(str(tmp), "w") as io:
+        io.write(nwb)
+    os.replace(tmp, path)
 
 
 # ============================================================================ detecting the format
@@ -479,9 +1042,14 @@ def sniff(path: Path) -> str | None:
         if "frame_idx" in h0 and ".x" in h0:
             return "sleap-csv"
         if ext != ".txt":
-            parts, _ = generic_columns(next(csv.reader([head[0].replace("\t", ",")])) if head[0] else [])
+            cells = [c.strip() for c in next(csv.reader([head[0].replace("\t", ",")]))] if head[0] else []
+            if "x1" in cells and "y1" in cells:
+                return "idtracker"
+            if {"frame", "individual", "x", "y"} <= set(cells) and "probability" in cells:
+                return "idtracker"
+            parts, _ = generic_columns(cells)
             if parts:
-                return "generic"
+                return "anipose" if _is_anipose(cells) else "generic"
         return None
     if ext in (".h5", ".hdf5"):
         try:
@@ -492,25 +1060,76 @@ def sniff(path: Path) -> str | None:
                 k = "df_with_missing" if "df_with_missing" in f else None
                 if k and ("table" in f[k] or "block0_values" in f[k]):
                     return "dlc"
+                if "Facemap" in f:
+                    return "facemap"
+                if "trajectories" in f and isinstance(f["trajectories"], h5py.Dataset) and f["trajectories"].ndim == 3:
+                    return "idtracker"
         except Exception:  # noqa: BLE001 - not an h5 we know
+            return None
+        return None
+    if ext == ".nwb":
+        try:
+            import h5py
+            with h5py.File(path, "r") as f:
+                found = []
+                f.visititems(lambda n, o: found.append(n) if _txt(o.attrs.get("neurodata_type", "")) == "PoseEstimation" else None)
+                return "nwb" if found else None
+        except Exception:  # noqa: BLE001
+            return None
+    if ext == ".mat":
+        try:
+            from scipy.io import whosmat
+            names = {w[0]: w[1] for w in whosmat(str(path))}
+            return "dannce" if "pred" in names and len(names["pred"]) == 3 else None
+        except NotImplementedError:
+            try:
+                import h5py
+                with h5py.File(path, "r") as f:
+                    return "dannce" if "pred" in f and f["pred"].ndim == 3 else None
+            except Exception:  # noqa: BLE001
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+    if ext == ".json":
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read(4096)
+        except OSError:
+            return None
+        if '"keypoints"' in head and ('"frame_id"' in head or '"instances"' in head or '"instance_info"' in head
+                                       or '"keypoint_scores"' in head):
+            return "mmpose"
+        return None
+    if ext == ".npy" and path.stem.startswith("trajectories"):
+        try:
+            with open(path, "rb") as f:
+                np.lib.format.read_magic(f)
+                hdr = f.read(200)
+            return "idtracker" if b"'O'" in hdr or b"|O" in hdr else None
+        except Exception:  # noqa: BLE001
             return None
     return None
 
 
 def read(path, fmt=None, video_size=None) -> Dataset:
     path = Path(path)
-    if fmt == "yolo" or (fmt is None and "*" in path.name):
+    if fmt == "yolo" or (fmt is None and path.name.endswith("_*.txt")):
         stem = path.name.rsplit("_*", 1)[0]
         return read_yolo(path.parent, stem, video_size)
+    if fmt == "trex":
+        m = re.match(r"^(.*)_([A-Za-z]+)\*\.(npz|csv)$", path.name)
+        if not m:
+            raise ReadError(f"{path.name}: not a TRex file set.")
+        ds = read_trex(path.parent, m.group(1), m.group(2), m.group(3))
+        return ds
     fmt = fmt or sniff(path)
+    readers = {"sleap-h5": read_sleap_h5, "sleap-csv": read_sleap_csv, "generic": read_generic, "anipose": read_generic,
+               "dannce": read_dannce, "facemap": read_facemap, "mmpose": read_mmpose, "idtracker": read_idtracker,
+               "nwb": read_nwb}
     if fmt in ("dlc", "dlc-ma"):
         ds = read_dlc_h5(path) if path.suffix.lower() in (".h5", ".hdf5") else read_dlc_csv(path)
-    elif fmt == "sleap-h5":
-        ds = read_sleap_h5(path)
-    elif fmt == "sleap-csv":
-        ds = read_sleap_csv(path)
-    elif fmt == "generic":
-        ds = read_generic(path)
+    elif fmt in readers:
+        ds = readers[fmt](path)
     else:
         raise ReadError(f"{path.name}: format not recognised.")
     if ds.n == 0:
@@ -620,7 +1239,7 @@ def match_video(stem: str, videos: list[Path], near: Path) -> Path | None:
 def scan(folder, single_file=None) -> dict:
     """Find tracking files and videos. Returns {"datasets": [...], "videos": [...], "skipped": [...]}."""
     folder = Path(folder)
-    videos, cands, skipped, yolo_dirs = [], [], [], set()
+    videos, cands, skipped, yolo_dirs, trex_seen = [], [], [], set(), set()
     files = [(Path(single_file), None)] if single_file else list(_walk(folder))
     if single_file:
         videos = [p for p, _ in _walk(Path(single_file).parent) if p.suffix.lower() in VIDEO_EXTS]
@@ -633,12 +1252,30 @@ def scan(folder, single_file=None) -> dict:
                                                    "then open the .h5 here."})
         elif ext == ".txt" and _YOLO_NAME.match(p.name):
             yolo_dirs.add(p.parent)
-        elif ext in (".csv", ".tsv", ".h5", ".hdf5"):
+        elif ext in (".npz", ".csv") and _TREX_NAME.match(p.name) and (p.parent, p.suffix) not in trex_seen \
+                and (_is_trex_npz(p) if ext == ".npz" else _is_trex_csv(p)):
+            trex_seen.add((p.parent, p.suffix))
+        elif ext in (".npz", ".csv") and (p.parent, p.suffix) in trex_seen and _TREX_NAME.match(p.name):
+            continue
+        elif ext in (".csv", ".tsv", ".h5", ".hdf5", ".nwb", ".mat", ".json", ".npy"):
             if p.name.endswith(("_meta.pickle", "_full.pickle")):
                 continue
             fmt = sniff(p)
             if fmt:
                 cands.append((p, fmt))
+    # TRex: files of a set seen before the first one was recognised (sorted names) – drop them from the candidates
+    cands = [(p, f) for p, f in cands if not ((p.parent, p.suffix) in trex_seen and _TREX_NAME.match(p.name))]
+    # idtracker.ai writes the same trajectories in several formats: keep one (h5 > npy > csv)
+    idt = {}
+    for p, fmt in cands:
+        if fmt == "idtracker":
+            key = p.parent.parent if p.parent.name == "trajectories_csv" else p.parent
+            idt.setdefault(key, []).append(p)
+    drop = set()
+    for key, lst in idt.items():
+        lst.sort(key=lambda q: {".h5": 0, ".hdf5": 0, ".npy": 1}.get(q.suffix.lower(), 2 if "tidy" not in q.name else 3))
+        drop |= set(lst[1:])
+    cands = [(p, f) for p, f in cands if p not in drop]
     # the same data saved twice (DeepLabCut writes .h5 and, optionally, .csv): keep one, the .csv
     by_stem = {}
     for p, fmt in cands:
@@ -647,8 +1284,17 @@ def scan(folder, single_file=None) -> dict:
     for (parent, stem), lst in by_stem.items():
         lst.sort(key=lambda t: 0 if t[0].suffix.lower() == ".csv" else 1)
         p, fmt = lst[0]
-        v = match_video(stem, videos, parent)
+        v = match_video(_video_hint(p, fmt), videos, parent)
         out.append(_entry(folder, p, fmt, v, [str(q) for q, _ in lst[1:]]))
+    for d, ext in sorted(trex_seen):
+        for (stem, prefix, e) in trex_groups(d):
+            if "." + e != ext.lower():
+                continue
+            first = d / sorted(trex_groups(d)[(stem, prefix, e)])[0][1]
+            if not (_is_trex_npz(first) if e == "npz" else _is_trex_csv(first)):
+                continue
+            v = match_video(stem, videos, d.parent if d.name == "data" else d)
+            out.append(_entry(folder, d / f"{stem}_{prefix}*.{e}", "trex", v, []))
     for d in sorted(yolo_dirs):
         for stem in yolo_groups(d):
             v = match_video(stem, videos, d.parent)
@@ -660,12 +1306,27 @@ def scan(folder, single_file=None) -> dict:
     return {"datasets": out, "videos": [str(v) for v in videos], "videos_without_data": lonely, "skipped": skipped}
 
 
+def _video_hint(p: Path, fmt: str) -> str:
+    """The name to match a video with: the file name, or for idtracker.ai the session folder (session_<video>)."""
+    if fmt == "idtracker":
+        for d in (p.parent, p.parent.parent, p.parent.parent.parent):
+            if d.name.startswith("session_"):
+                return d.name[len("session_"):]
+    if fmt == "facemap" and p.stem.endswith("_FacemapPose"):
+        return p.stem[: -len("_FacemapPose")]
+    return p.stem
+
+
 def _entry(root: Path, p: Path, fmt: str, video: Path | None, also: list) -> dict:
     try:
         rel = str(p.relative_to(root))
     except ValueError:
         rel = p.name
-    label = video.stem if video else re.split(r"DLC_|\.predictions|\.analysis", p.stem)[0]
+    label = video.stem if video else re.split(r"DLC_|\.predictions|\.analysis|_FacemapPose", p.stem)[0]
+    if not video and fmt == "idtracker":
+        label = _video_hint(p, fmt) if _video_hint(p, fmt) != p.stem else p.parent.parent.name
+    if not video and fmt == "trex":
+        label = p.name.split("_", 1)[0] if "*" in p.name else label
     tags = []
     if "_filtered" in p.stem:
         tags.append("filtered by DLC")
@@ -714,9 +1375,9 @@ def _fmt_col(v: np.ndarray, decimals: int) -> list[str]:
     return out
 
 
-def write_dlc_csv(path: Path, ds: Dataset, x, y, p, extra_points=None, decimals=4, scorer_suffix=""):
-    """DeepLabCut csv (3 header rows, 4 for multi-animal). extra_points: {name: (x, y)} added as bodyparts
-    of the first individual (e.g. a centroid you made)."""
+def write_dlc_csv(path: Path, ds: Dataset, x, y, p, extra_points=None, decimals=4, scorer_suffix="", z=None):
+    """DeepLabCut csv (3 header rows, 4 for multi-animal). extra_points: {name: (x, y[, z])} added as bodyparts
+    of the first individual (e.g. a centroid you made). With z: DeepLabCut 3D layout (x, y, z, no likelihood)."""
     multi = ds.meta.get("multi") or len(ds.individuals) > 1
     scorer = (ds.scorer or "TrackKit") + scorer_suffix
     names_i, names_b, cols = [], [], []
@@ -725,10 +1386,15 @@ def write_dlc_csv(path: Path, ds: Dataset, x, y, p, extra_points=None, decimals=
         ind, bp = ds.track_parts(t)
         if ds.meta.get("present") and not ds.meta["present"][t]:
             continue
-        for co, arr in (("x", x[:, t]), ("y", y[:, t]), ("likelihood", p[:, t])):
+        trip = (("x", x[:, t]), ("y", y[:, t]), ("z", z[:, t])) if z is not None else \
+            (("x", x[:, t]), ("y", y[:, t]), ("likelihood", p[:, t]))
+        for co, arr in trip:
             names_i.append(ind or "individual1"); names_b.append(bp); cols.append((co, arr))
-    for name, (ex, ey) in (extra_points or {}).items():
-        for co, arr in (("x", ex), ("y", ey), ("likelihood", np.where(np.isfinite(ex), 1.0, np.nan))):
+    for name, pt in (extra_points or {}).items():
+        ex, ey = pt[0], pt[1]
+        trip = (("x", ex), ("y", ey), ("z", pt[2] if len(pt) > 2 and pt[2] is not None else np.full(len(ex), np.nan))) \
+            if z is not None else (("x", ex), ("y", ey), ("likelihood", np.where(np.isfinite(ex), 1.0, np.nan)))
+        for co, arr in trip:
             names_i.append(ds.individuals[0] or "individual1"); names_b.append(name); cols.append((co, arr))
     n = x.shape[0]
     header = [["scorer"] + [scorer] * len(cols)]
@@ -748,23 +1414,56 @@ def write_dlc_csv(path: Path, ds: Dataset, x, y, p, extra_points=None, decimals=
     _ = nb
 
 
-def write_long_csv(path: Path, ds: Dataset, x, y, p, status, time=None, extra_points=None, decimals=4):
-    """One row per frame and point: frame, time_s, individual, bodypart, x, y, likelihood, status."""
+def write_long_csv(path: Path, ds: Dataset, x, y, p, status, time=None, extra_points=None, decimals=4, z=None):
+    """One row per frame and point: frame, time_s, individual, bodypart, x, y, [z,] likelihood, status."""
     from processing import status_words
     n, T = x.shape
     tmp = path.with_suffix(path.suffix + ".partial")
+    nanc = np.full(n, np.nan)
     with open(tmp, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["frame", "time_s", "individual", "bodypart", "x", "y", "likelihood", "status"])
-        pts = [(ds.track_parts(t), x[:, t], y[:, t], p[:, t], status[:, t]) for t in range(T)]
-        for name, (ex, ey) in (extra_points or {}).items():
-            pts.append(((ds.individuals[0], name), ex, ey, np.full(n, np.nan), np.zeros(n, np.uint8)))
-        fx = [(_fmt_col(a, decimals), _fmt_col(b, decimals), _fmt_col(c, 4)) for _, a, b, c, _ in pts]
+        w.writerow(["frame", "time_s", "individual", "bodypart", "x", "y"] + (["z"] if z is not None else []) +
+                   ["likelihood", "status"])
+        pts = [(ds.track_parts(t), x[:, t], y[:, t], z[:, t] if z is not None else nanc, p[:, t], status[:, t]) for t in range(T)]
+        for name, pt in (extra_points or {}).items():
+            pz = pt[2] if len(pt) > 2 and pt[2] is not None else nanc
+            pts.append(((ds.individuals[0], name), pt[0], pt[1], pz, nanc, np.zeros(n, np.uint8)))
+        fx = [(_fmt_col(a, decimals), _fmt_col(b, decimals), _fmt_col(c, decimals), _fmt_col(d, 4)) for _, a, b, c, d, _ in pts]
         words = [[status_words(int(s)) for s in st] for *_, st in pts]
         tt = _fmt_col(time, 4) if time is not None else [""] * n
         for i in range(n):
             for k, ((ind, bp), *_r) in enumerate(pts):
-                w.writerow([int(ds.frames[i]), tt[i], ind, bp, fx[k][0][i], fx[k][1][i], fx[k][2][i], words[k][i]])
+                w.writerow([int(ds.frames[i]), tt[i], ind, bp, fx[k][0][i], fx[k][1][i]] +
+                           ([fx[k][2][i]] if z is not None else []) + [fx[k][3][i], words[k][i]])
+    os.replace(tmp, path)
+
+
+def write_table_like(path: Path, ds: Dataset, x, y, p, z=None, decimals=4):
+    """A copy of a table (generic .csv, Anipose) with the cleaned coordinates in the same columns;
+    every other column is kept as it was. Removed points get empty cells."""
+    lines = _read_lines(ds.path)
+    delim = "\t" if lines and lines[0].count("\t") > lines[0].count(",") else ","
+    rows = list(csv.reader(lines, delimiter=delim))
+    parts = ds.meta.get("parts") or {}
+    body = [r for r in rows[1:] if any(c.strip() for c in r)]
+    if len(body) != ds.n:
+        raise ReadError("The original table changed since it was opened – open it again.")
+    for b, bp in enumerate(ds.bodyparts):
+        cols = parts.get(bp, {})
+        for k, arr in (("x", x), ("y", y), ("z", z), ("p", p)):
+            if k not in cols or arr is None:
+                continue
+            vals = _fmt_col(np.asarray(arr[:, b], float), decimals if k != "p" else 4)
+            j = cols[k]
+            for i, r in enumerate(body):
+                while len(r) <= j:
+                    r.append("")
+                r[j] = vals[i]
+    tmp = path.with_suffix(path.suffix + ".partial")
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, delimiter=delim)
+        w.writerow(rows[0])
+        w.writerows(body)
     os.replace(tmp, path)
 
 

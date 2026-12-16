@@ -4,7 +4,10 @@
 
 **Look at, check, clean and analyse pose-tracking data** – from [DeepLabCut](https://github.com/DeepLabCut/DeepLabCut),
 [SLEAP](https://sleap.ai), [Lightning Pose](https://github.com/paninski-lab/lightning-pose),
-[YOLO pose](https://docs.ultralytics.com/tasks/pose/) or any table with x / y columns – **on top of the raw videos**.
+[YOLO pose](https://docs.ultralytics.com/tasks/pose/), [Anipose](https://anipose.readthedocs.io) and
+[DANNCE](https://github.com/spoonsso/dannce) (3D), [Facemap](https://github.com/MouseLand/facemap),
+[MMPose](https://github.com/open-mmlab/mmpose), [idtracker.ai](https://idtracker.ai), [TRex](https://trex.run),
+[NWB](https://www.nwb.org) files (ndx-pose) or any table with x / y columns – **on top of the raw videos**.
 
 It runs **on your own computer** (Mac, Windows or Linux). The browser is only its window: nothing is uploaded anywhere.
 Your original files are **never modified**.
@@ -19,14 +22,21 @@ Your original files are **never modified**.
   interpolated and corrected points marked. Fast with hundreds of thousands of frames.
 - **② Clean** with a recipe of steps you can see and change: likelihood filter, outside the frame, jump filter
   (running median), speed limit, skeleton check, interpolation (linear / pchip / cubic / nearest), smoothing
-  (Savitzky–Golay / median / Gaussian / mean), identity swaps for several animals – each step says **how many points it
+  (Savitzky–Golay / median / Gaussian / mean), a **Kalman filter + smoother**, identity swaps for several animals –
+  each step says **how many points it
   changed and where**. Or let TrackKit **suggest a recipe** from the check.
 - **Correct by hand**: drag a point, delete it, restore it, place a missing one.
 - **③ Variables**: speed, acceleration, distances, direction, joint angles, turning speed, body centre (new points),
-  distance travelled, time in a zone (drawn on the video), your own formulas – in px or cm (measure the scale on the video).
+  distance travelled, zones (drawn on the video) with **time inside, entries, latencies and visit lengths**, a **heatmap**,
+  your own formulas – in px or cm (measure the scale on the video).
+- **Align to the animal**: turn the view so the animal always faces up, and save **egocentric coordinates**.
+- **3D data** (Anipose, DANNCE, DeepLabCut 3D): look from the top or the sides; cleaning and variables use x, y and z.
 - **④ Save**: cleaned data in the **same format** (DeepLabCut .csv, SLEAP analysis .h5) or a long table with the status
   of every point, the variables, a **report** of everything that was done (for your methods section) and a **recipe**
-  file. Apply the same recipe to **all files of a folder** in one click.
+  file, or **NWB** (ndx-pose). Apply the same recipe to **all files of a folder** in one click.
+- **🎬 A video with the points** drawn on it, exactly as you see them, for any range of frames.
+- **🏷 The worst frames for DeepLabCut**: the frames where the tracking was worst, as images with the points already placed
+  (DeepLabCut `labeled-data` layout), to correct them and retrain the network.
 - Your work is **saved automatically** next to the data and reloaded when you open the file again.
 
 Built-in guide: **? Guide** in the app, or the **(i)** next to each setting.
@@ -103,7 +113,15 @@ Keys: `Space` play/pause · `←` `→` frame (`Shift`: 10) · `[` `]` previous/
 | SLEAP | analysis `.h5` (*File → Export Analysis HDF5*) or the `.csv` export | `.slp` project files must be exported first |
 | Lightning Pose and other tools writing the DLC format | `.csv` | read like DeepLabCut |
 | YOLO pose (Ultralytics) | the `labels/` folder of `predict(save_txt=True)` | relative coordinates: the video is needed for pixels; no identities across frames |
-| Any table | `.csv` with `<part>_x`, `<part>_y` (+ `_likelihood` / `_score` / `_p`) columns, optional `frame` | |
+| Anipose (3D) | `pose-3d/*.csv` (`<part>_x/_y/_z/_score…`) | shown in space (top / side views); score = likelihood |
+| DANNCE (3D) | `save_data_AVG.mat` (`pred`, `p_max`) | joint names from a skeleton `.mat` (`joint_names`, `joints_idx`) next to it |
+| DeepLabCut 3D | triangulated `.csv` / `.h5` with x, y, z | |
+| Facemap | `<video>_FacemapPose.h5` | |
+| MMPose | the `.json` of the inferencer (`pred_out_dir`) | no identities across frames |
+| idtracker.ai | `session_<video>/trajectories/trajectories.h5` (or `.npy`, `trajectories.csv`, tidy csv) | one point per animal; likelihood = identity probability |
+| TRex | the exported `<video>_fish0.npz`, `_fish1.npz` … (or .csv) | head + centre per animal, cm → px with `cm_per_pixel` |
+| NWB | `.nwb` with ndx-pose `PoseEstimation` | one animal per PoseEstimation |
+| Any table | `.csv` with `<part>_x`, `<part>_y` (+ `_likelihood` / `_score` / `_p`, optional `_z`) columns, optional `frame` | |
 
 Videos are read with OpenCV (mp4, avi, mov, mkv, …), frame-exact.
 
@@ -121,6 +139,7 @@ All steps work on a **copy**, in the order of the recipe; each point keeps a sta
 | Skeleton check | when a skeleton segment's length is abnormal (median ± k·MAD), the less sure of its two points is removed |
 | Interpolation | gaps up to *n* frames with a valid point on both sides are filled (linear / pchip / cubic / nearest) |
 | Smoothing | each continuous stretch is filtered (Savitzky–Golay / median / Gaussian / mean); gaps are never bridged |
+| Kalman filter | constant-velocity Kalman filter + RTS smoother per coordinate: smooths, fills gaps up to *n* frames, optionally replaces outliers; unsure points count less |
 | Swap identities | two animals' points are exchanged in a range of frames |
 | Hand corrections | applied last: moved / removed / restored points |
 
@@ -132,11 +151,16 @@ Everything goes to a folder `trackkit/` **next to the tracking file**:
 
 | File | Content |
 |---|---|
-| `<name>_clean.csv` / `<name>_clean.analysis.h5` | cleaned data, same format as the original (DeepLabCut .csv; SLEAP .h5 for SLEAP) |
+| `<name>_clean.csv` / `<name>_clean.analysis.h5` / `<name>_clean.nwb` | cleaned data, same format as the original (DeepLabCut .csv; SLEAP .h5 for SLEAP; same table for tables and Anipose) or NWB |
 | `<name>_clean_long.csv` | (option) one row per frame and point: frame, time, individual, body part, x, y, likelihood, status |
 | `<name>_variables.csv` | your variables, with frame and time |
 | `<name>_report.md` | what was done, in which order, with which settings and how many points changed |
 | `<name>_recipe.json` | the recipe, skeleton, units and variables – load it on other files |
+| `<name>_zones.csv` | per zone: time inside, share, entries, first time inside / first entry, mean and longest visit |
+| `<name>_heatmap.png` | where a point spent its time, over the video's background |
+| `<name>_egocentric.csv` | (option) every point in the animal's own coordinates (forward, left) |
+| `<name>_labeled_clean_<from>-<to>.mp4` | (🎬) the video with the points drawn on it |
+| `for_deeplabcut/labeled-data/<video>/` | (🏷) worst frames as PNG + `CollectedData_<scorer>.csv` + README with the next steps |
 | `<name>.trackkit.json` | your work in progress (saved automatically) |
 
 Likelihood in the cleaned file: by default removed points get 0 and interpolated / corrected points get 1, so tools that
@@ -165,8 +189,11 @@ TrackKit updates itself from this GitHub page:
 
 ```
 app.py         Flask server: API, sessions (one per open file), export, batch, settings, updates (port 5057)
-trackio.py     reading / writing DeepLabCut, SLEAP, YOLO pose, generic tables; finding files + videos in a folder
-processing.py  the check (quality, problems), the cleaning steps, variables (incl. a safe formula evaluator)
+trackio.py     reading / writing all formats (DeepLabCut, SLEAP, YOLO, Anipose, DANNCE, Facemap, MMPose, idtracker.ai,
+               TRex, NWB, tables); finding files + videos in a folder
+exports.py     video with the points, heatmap picture, frames for DeepLabCut
+processing.py  the check (quality, problems), the cleaning steps (incl. Kalman), variables (incl. a safe formula evaluator),
+               zone statistics, egocentric coordinates, choice of the worst frames
 video.py       exact frames of the raw videos as JPEG (OpenCV), with a small cache
 updater.py     checks GitHub for new versions and installs them (update.json = which repository)
 launcher.py    opens the app window (Chrome/Edge/Brave --app), app icon, start at login
@@ -199,4 +226,5 @@ print([r["text"] + f": {r['changed']}" for r in out["reports"]])
 
 ## Licence
 [MIT](LICENSE). Third-party libraries (installed from PyPI, not included here): see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-TrackKit only reads and writes the file formats of DeepLabCut, SLEAP and Ultralytics; it contains none of their code.
+TrackKit only reads and writes the file formats of DeepLabCut, SLEAP, Ultralytics, Anipose, DANNCE, Facemap, MMPose,
+idtracker.ai and TRex; it contains none of their code. NWB files are written with pynwb and ndx-pose.

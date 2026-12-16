@@ -2,6 +2,13 @@
 "use strict";
 
 const TIPS = {
+  ego: "Turns the picture around the <b>centre</b> point so that the line centre → <b>facing</b> point always points up: you see every body part relative to the animal itself (e.g. centre = body centre, facing = nose). In ④ Save, the <b>egocentric table</b> gives every point in these coordinates: <i>forward</i> along the body, <i>left</i> to the animal's left, in pixels.",
+  zones: "Computed from the zone variables of ③ (one row per zone). <b>Entries</b>: times the point came in from outside. <b>First in</b>: when it was inside the first time (0 if it starts inside); <b>1st entry</b>: the first entry from outside. A visit must last at least the frames you set, and shorter absences don't end it – so a point on the border isn't counted as many entries. Frames without position are not counted.",
+  heatmap: "Where a point spent its time: the picture is divided into squares and each square is coloured by the share of frames the point was in it (smoothed by the value you set, in squares). Drawn on the median picture of the video, with your zones. Saved as …_heatmap.png in ④ Save.",
+  render: "A new .mp4 of the frames you choose with the points drawn on the raw video – the way they look now (colours, size, trail, names, skeleton, hidden points, zones, dimming). Interpolated points get an orange ring, corrected ones a purple ring. Saved in the trackkit folder; the original video is not changed.",
+  dlcframes: "Picks the frames where the tracker did worst (most unsure, missing or jumping points), spread over the recording, and saves them as images with a <code>CollectedData_&lt;scorer&gt;.csv</code> in DeepLabCut's <code>labeled-data</code> layout, with the points already placed (cleaned or original) so you only correct them. A README explains how to add them to your DeepLabCut project and retrain.",
+  knoise: "How much the tracker's points wobble around the true position (standard deviation, pixels). Larger = smoother result, follows the measurements less. Typical: 1–5 px.",
+  kaccel: "How freely the animal can change speed from one frame to the next (pixels per frame², standard deviation). Larger = follows fast movements better but smooths less. Typical: 0.5–3.",
   thr: "The <b>likelihood</b> (DeepLabCut) or <b>score</b> (SLEAP) is how sure the tracker was about each point, 0–1. Points below this value count as <b>unsure</b> in the check, are drawn hollow in <i>Original</i> view, and are the default threshold of the Likelihood filter. 0.6 is a common choice; DeepLabCut's own default is 0.6, many labs use 0.9.",
   jump: "A <b>jump</b> is a move between two frames that is much bigger than usual. Empty = automatic, separately for every point: its typical move per frame + 12 × its robust spread (MAD), at least 5 px. Type a number to use the same limit (pixels per frame) for all points.",
   score: "A rough summary: 100 minus the share of missing and unsure points, minus a penalty for jumps. Useful to compare files and to see what cleaning did – not a scientific measure.",
@@ -50,6 +57,12 @@ const HELP = [
       <tr><td>SLEAP</td><td>analysis <code>.h5</code> – in SLEAP: <i>File → Export Analysis HDF5</i>; or the .csv export</td><td>.slp project files can't be read directly: export them first.</td></tr>
       <tr><td>Lightning Pose, DeepPoseKit, others</td><td>files in DeepLabCut format (scorer / bodyparts / coords header)</td><td>read like DeepLabCut</td></tr>
       <tr><td>YOLO pose (Ultralytics)</td><td>the <code>labels</code> folder of <code>predict(save_txt=True)</code>: one <code>video_N.txt</code> per frame</td><td>Coordinates are relative: the video is needed to get pixels. No identities between frames.</td></tr>
+      <tr><td>3D: Anipose, DANNCE, DeepLabCut 3D</td><td>Anipose <code>pose-3d/*.csv</code>; DANNCE <code>save_data_AVG.mat</code> (joint names from a skeleton <code>.mat</code> with <code>joint_names</code> next to it); DeepLabCut 3D .csv/.h5 with x, y, z</td><td>Shown in space without video: choose the view above the picture (top x–y, side x–z or y–z). Cleaning, checks and variables use all three coordinates; directions (angle) are in the x–y plane.</td></tr>
+      <tr><td>Facemap</td><td><code>video_FacemapPose.h5</code></td><td>Keypoints with likelihood.</td></tr>
+      <tr><td>MMPose</td><td>the <code>.json</code> written by the inferencer with <code>pred_out_dir</code></td><td>No identities between frames: instances are ordered by confidence.</td></tr>
+      <tr><td>idtracker.ai</td><td><code>session_&lt;video&gt;/trajectories/trajectories.h5</code> (or .npy, or <code>trajectories.csv</code>)</td><td>One point per animal; likelihood = identity probability. The video is found by the session folder's name.</td></tr>
+      <tr><td>TRex</td><td>the exported <code>&lt;video&gt;_fish0.npz, _fish1.npz…</code> (or .csv)</td><td>Head and centre of each animal; converted from cm to pixels with cm_per_pixel when the files have it.</td></tr>
+      <tr><td>NWB</td><td><code>.nwb</code> with ndx-pose PoseEstimation</td><td>Each PoseEstimation is one animal. ④ Save can also write NWB.</td></tr>
       <tr><td>Anything else</td><td>.csv with columns like <code>nose_x, nose_y, nose_likelihood</code> (also <code>.x/.y</code>, <code>score</code>, <code>conf</code>, <code>p</code>)</td><td>An optional column <code>frame</code> gives the frame numbers.</td></tr>
     </table>
     <h4>Matching data and videos</h4>
@@ -134,6 +147,12 @@ const HELP = [
       ["running median", "kills single spikes, makes steps"], ["Gaussian", "weighted mean with a bell curve, sigma in frames – very smooth"],
       ["running mean", "plain moving average"], ["Window", "frames (odd); the seconds are shown next to it"]],
     "Speeds and accelerations computed from unsmoothed points are very noisy: a light smoothing (Savitzky–Golay, ~0.15–0.3 s) is usual.") },
+  { id: "kalman", title: "Step: Kalman filter", html: STEP_DETAIL("Kalman filter",
+    "Smooths, fills short gaps and (optionally) replaces single wrong points in one step, using a simple model of how bodies move.",
+    "Each point is followed with a <b>constant-velocity</b> model: from one frame to the next it keeps its speed, plus a random acceleration (<i>movement freedom</i>). Every tracked position is a measurement with an error (<i>measurement noise</i>); with <i>unsure points count less</i> the error is divided by the likelihood, so a point with likelihood 0.25 counts 4× less. A forward pass (Kalman filter) and a backward pass (Rauch–Tung–Striebel smoother) give the best estimate in every frame using the frames before <b>and</b> after. Positions that moved more than 0.01 px are marked <i>smoothed</i>; gaps up to the maximum between two valid points are filled (marked <i>interpolated</i>); with outlier replacement, points further than that many standard deviations from the prediction are ignored and replaced by the estimate (marked <i>interpolated</i>). Each coordinate is filtered separately (x, y and z for 3D).",
+    [["Measurement noise", "pixels: how much the tracker wobbles. Larger = smoother."], ["Movement freedom", "px/frame²: how quickly speed can change. Larger = follows fast moves, smooths less."],
+      ["Fill gaps up to", "frames; longer gaps stay empty"], ["Replace outliers", "standard deviations; 0 = off. 4–6 is a cautious value."]],
+    "Use it instead of interpolation + smoothing, after the filters that remove bad points. The ratio of the two values matters most: noise 3 and freedom 1 is a gentle start; check fast movements in the speed plot.") },
   { id: "swap", title: "Step: Swap identities", html: STEP_DETAIL("Swap identities",
     "For several animals: the tracker sometimes swaps them (animal A gets B's points and vice versa).",
     "In the frames from–to, all points of the two animals are exchanged (positions, likelihoods and statuses). Find the start and end of a swap on the video and use “← here”. Add one step for each swap.",
@@ -154,7 +173,17 @@ const HELP = [
       <tr><td><b>In a zone</b></td><td>1 inside a rectangle / circle you draw on the video, 0 outside – the mean is the share of time inside.</td></tr>
       <tr><td><b>Formula</b></td><td>your own; see the ⓘ next to it.</td></tr>
     </table>
-    <p>A frame without a position gives an empty value (not 0).</p>` },
+    <p>A frame without a position gives an empty value (not 0). With 3D data, speeds, distances and joint angles are in 3D.</p>
+    <h4>Zones</h4>
+    <p>As soon as there is a zone, the <b>Zones</b> card shows for each one: time inside, share of time, number of entries, the time of the
+      first visit and of the first entry, and the mean visit length. A visit must last at least the frames you set (default 1); absences
+      shorter than that don't end it. Saved as <code>…_zones.csv</code> and in the report.</p>
+    <h4>Heatmap</h4>
+    <p>Where a point spent its time, over the median picture of the video. Choose the point (a centroid is usually best), the number of
+      squares and the smoothing. Saved as <code>…_heatmap.png</code>.</p>
+    <h4>Align to the animal</h4>
+    <p>Display → <i>Align to the animal</i> turns the view so that the animal always faces up (centre and facing point of your choice);
+      ④ Save → <i>egocentric table</i> writes every point in the animal's own coordinates (forward, left).</p>` },
 
   { id: "save", title: "④ Saving and the report", html: `
     <p>Everything goes into <code>trackkit/</code> next to the tracking file:</p>
@@ -167,7 +196,18 @@ const HELP = [
         Paste it into your methods / lab notebook.</li>
       <li><code>…_recipe.json</code> – the recipe and variables, to load on another file (④ → Load a recipe).</li>
       <li><code>….trackkit.json</code> – your work, saved automatically while you work.</li>
-    </ul>` },
+      <li><code>…_clean.nwb</code> – with <i>NWB (ndx-pose)</i>: one PoseEstimation per animal, a series per body part, likelihood as confidence.</li>
+      <li><code>…_zones.csv</code>, <code>…_heatmap.png</code>, <code>…_egocentric.csv</code> – when you have zones / tick the options.</li>
+    </ul>
+    <h4>🎬 Video with the points</h4>
+    <p>Writes an .mp4 of a range of frames with the points drawn as they look in TrackKit (handy for talks and to show what cleaning did).
+      Choose cleaned or original points, the size (smaller = faster) and the speed.</p>
+    <h4>🏷 Frames to label again</h4>
+    <p>Takes the frames where the tracking was worst (most unsure, missing and jumping points, at least N frames apart) and saves them
+      as images in DeepLabCut's <code>labeled-data/&lt;video&gt;</code> layout with a <code>CollectedData</code> csv that already
+      contains the points – you only correct them, then retrain. Follow <code>README_DeepLabCut.txt</code> in
+      <code>trackkit/for_deeplabcut</code>. The scorer name is read from the project's <code>config.yaml</code> when it is found
+      above the data.</p>` },
 
   { id: "app", title: "App, updates, troubleshooting", html: `
     <p>TrackKit runs on your computer (Python); the window is a browser page at <code>http://127.0.0.1:5057</code>. Nothing is uploaded.</p>

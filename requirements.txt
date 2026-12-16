@@ -5,3 +5,5 @@ opencv-python-headless>=4.8
 h5py>=3.8
 pillow>=10.0
 requests>=2.31
+pynwb>=2.8
+ndx-pose>=0.2

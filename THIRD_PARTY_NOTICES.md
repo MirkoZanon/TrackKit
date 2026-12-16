@@ -12,9 +12,14 @@ repository; the libraries below are downloaded from PyPI when TrackKit is set up
 | [h5py](https://www.h5py.org/) | reading / writing .h5 files | BSD-3-Clause |
 | [Pillow](https://python-pillow.org/) | images | MIT-CMU (HPND) |
 | [Requests](https://requests.readthedocs.io/) | update check | Apache-2.0 |
+| [pynwb](https://github.com/NeurodataWithoutBorders/pynwb) (with hdmf, pandas, …) | writing NWB files | BSD-3-Clause |
+| [ndx-pose](https://github.com/rly/ndx-pose) | the NWB pose extension | BSD-3-Clause |
 
 ## File formats
 
 TrackKit reads and writes the file formats of [DeepLabCut](https://github.com/DeepLabCut/DeepLabCut),
-[SLEAP](https://github.com/talmolab/sleap) and [Ultralytics YOLO](https://github.com/ultralytics/ultralytics). It does not
+[SLEAP](https://github.com/talmolab/sleap), [Ultralytics YOLO](https://github.com/ultralytics/ultralytics),
+[Anipose](https://github.com/lambdaloop/anipose), [DANNCE](https://github.com/spoonsso/dannce),
+[Facemap](https://github.com/MouseLand/facemap), [MMPose](https://github.com/open-mmlab/mmpose),
+[idtracker.ai](https://gitlab.com/polavieja_lab/idtrackerai) and [TRex](https://github.com/mooch443/trex). It does not
 contain or call code of these projects. Please cite the tool you used for tracking in your publications.
