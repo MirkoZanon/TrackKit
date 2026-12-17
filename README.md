@@ -71,7 +71,9 @@ You need **Python 3.10 or newer**. Everything else is installed automatically th
 4. The first start takes a minute or two (it installs what it needs). Then TrackKit opens in its own window.
 
 ### Windows
-1. **Python**: install it from <https://www.python.org/downloads/> and tick **"Add python.exe to PATH"**.
+1. **Python**: any Python 3.10 – 3.14 from <https://www.python.org/downloads/> (tick **"Add python.exe to PATH"**).
+   If you have none – or only a newer one, such as 3.15, for which some libraries are not ready yet – `start.bat`
+   installs Python 3.13 next to it by itself (with the Python install manager or winget); your Python stays.
 2. **Get TrackKit** (Download ZIP, then right-click it → **Extract All…**, or `git clone`). Put it in a normal folder
    such as `C:\Users\<you>\TrackKit` – better not inside OneDrive.
 3. **Double-click `start.bat`.** If SmartScreen warns you: *More info* → *Run anyway*.
@@ -168,6 +170,9 @@ filter by likelihood (SimBA, DLC tools…) treat them correctly. Choose *keep th
 
 ## 7. Troubleshooting
 
+- **"Failed building wheel for h5py" / "could not find module hdf5.dll"** – your Python is too new for h5py. Start
+  version 0.2.1 or later with `start.bat` / `start.command` again: it picks (or installs) Python 3.13 and sets TrackKit up
+  again. If h5py still can't be installed, TrackKit starts anyway and says which files can't be opened.
 - **The first start fails** – usually no internet or a proxy: start again. Delete the `.venv` folder (Mac) or
   `%USERPROFILE%\.trackkit\venv` (Windows) to install from scratch.
 - **No tracking files found** – see *4. Supported files*; `.slp` files must be exported from SLEAP first.

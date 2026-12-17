@@ -1816,6 +1816,11 @@ function showJustUpdated() {
 // ============================================================================ start
 (async function init() {
   try { S.sys = await api("/api/state"); } catch (e) { toast("Cannot reach the TrackKit server: " + e.message, true, 10000); return; }
+  if (S.sys.missing && S.sys.missing.length) {
+    toast(`⚠ Not installed on this computer: ${S.sys.missing.map((m) => `<b>${esc(m.name)}</b> (for ${esc(m.for)})`).join(", ")}.<br>` +
+      `Usually your Python is too new for it. Close TrackKit and start it again with <b>start.bat</b> / <b>start.command</b>: ` +
+      `it installs a suitable Python and the missing libraries.`, true, 15000);
+  }
   S.settings = S.sys.settings;
   $("#thr").value = S.settings.likelihood_threshold; $("#thrN").value = S.settings.likelihood_threshold;
   fillRecent(S.settings.recent_folders);

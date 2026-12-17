@@ -323,9 +323,12 @@ def _install_requirements(folder: Path, before: bytes | None) -> str:
     if not req.exists() or req.read_bytes() == before:
         return ""
     _progress("libraries")
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "-r", str(req)],
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--prefer-binary", "-r", str(req)],
                        capture_output=True, text=True, timeout=600)
-    if r.returncode != 0:
+    if r.returncode != 0:                 # at least the essential libraries, so the new version starts
+        core = [l for l in req.read_text().splitlines() if l.strip() and not re.match(r"(?i)^(h5py|pynwb|ndx-pose)", l.strip())]
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--prefer-binary", *core],
+                       capture_output=True, text=True, timeout=600)
         return ("New libraries could not be installed now; they will be installed the next time you start "
                 f"{APP_NAME} with the start file. " + (r.stderr or "")[-300:])
     marker = Path(sys.prefix) / "requirements.installed"     # the environment TrackKit runs in

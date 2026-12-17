@@ -179,6 +179,16 @@ def ping():
     return jsonify(app="TrackKit", version=VERSION)
 
 
+OPTIONAL_LIBS = {"h5py": "SLEAP .h5, DeepLabCut .h5, Facemap, idtracker.ai .h5 and NWB files",
+                 "pynwb": "saving as NWB", "ndx_pose": "saving as NWB"}
+
+
+def missing_libs() -> list:
+    """Optional libraries that could not be installed (e.g. no ready-made version for a very new Python)."""
+    import importlib.util
+    return [{"name": k, "for": v} for k, v in OPTIONAL_LIBS.items() if importlib.util.find_spec(k) is None]
+
+
 @app.get("/api/state")
 def state():
     ucfg = updater.config()
@@ -186,7 +196,7 @@ def state():
                    shortcut=launcher.shortcut_exists(), defaults=DEFAULTS, platform=sys.platform,
                    python=sys.version.split()[0], step_info=pr.STEP_INFO, step_defaults=pr.DEFAULTS,
                    var_info=pr.VAR_INFO, formats=trackio.FORMAT_NAMES,
-                   formula_funcs=[k for k in pr.SAFE_FUNCS if k != "pi"])
+                   formula_funcs=[k for k in pr.SAFE_FUNCS if k != "pi"], missing=missing_libs())
 
 
 @app.post("/api/settings")

@@ -1111,7 +1111,24 @@ def sniff(path: Path) -> str | None:
     return None
 
 
+def has_h5py() -> bool:
+    try:
+        import h5py  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def read(path, fmt=None, video_size=None) -> Dataset:
+    try:
+        return _read(path, fmt, video_size)
+    except ModuleNotFoundError as exc:
+        raise ReadError(f"Opening this file needs the library '{exc.name}', which could not be installed on this computer "
+                        "(usually: your Python version is too new for it). Start TrackKit with start.bat / start.command "
+                        "again: it installs a suitable Python and the library.") from exc
+
+
+def _read(path, fmt=None, video_size=None) -> Dataset:
     path = Path(path)
     if fmt == "yolo" or (fmt is None and path.name.endswith("_*.txt")):
         stem = path.name.rsplit("_*", 1)[0]
@@ -1240,6 +1257,7 @@ def scan(folder, single_file=None) -> dict:
     """Find tracking files and videos. Returns {"datasets": [...], "videos": [...], "skipped": [...]}."""
     folder = Path(folder)
     videos, cands, skipped, yolo_dirs, trex_seen = [], [], [], set(), set()
+    h5ok = has_h5py()
     files = [(Path(single_file), None)] if single_file else list(_walk(folder))
     if single_file:
         videos = [p for p, _ in _walk(Path(single_file).parent) if p.suffix.lower() in VIDEO_EXTS]
@@ -1257,6 +1275,9 @@ def scan(folder, single_file=None) -> dict:
             trex_seen.add((p.parent, p.suffix))
         elif ext in (".npz", ".csv") and (p.parent, p.suffix) in trex_seen and _TREX_NAME.match(p.name):
             continue
+        elif ext in (".h5", ".hdf5", ".nwb") and not h5ok:
+            skipped.append({"path": str(p), "why": "needs the library h5py, which is not installed – start TrackKit again "
+                                                   "with start.bat / start.command to install it."})
         elif ext in (".csv", ".tsv", ".h5", ".hdf5", ".nwb", ".mat", ".json", ".npy"):
             if p.name.endswith(("_meta.pickle", "_full.pickle")):
                 continue

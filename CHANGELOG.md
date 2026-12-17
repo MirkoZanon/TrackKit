@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 – setup that checks itself
+- `start.bat` (Windows) chooses a Python that all libraries support (3.13, 3.12, 3.14, 3.11, 3.10). If there is none –
+  e.g. only Python 3.15, for which h5py can't be installed yet – it installs Python 3.13 next to it (Python install
+  manager or winget) and sets TrackKit up again. `start.command` (Mac) also picks a suitable Python.
+- An environment made with an unsuitable Python is made again automatically; libraries are installed as ready-made
+  packages when possible (`--prefer-binary`).
+- If an optional library (h5py, pynwb, ndx-pose) still fails, TrackKit installs the others and starts anyway: it says which
+  files can't be opened, and .h5 / .nwb files are listed as skipped with the reason.
+
 ## 0.2.0 – more trackers, 3D, Kalman, zones, videos
 - New formats: Anipose and DANNCE (3D), DeepLabCut 3D (z is now used), Facemap, MMPose, idtracker.ai, TRex, NWB (ndx-pose).
 - 3D data: top and side views (x–y, x–z, y–z); checks, cleaning, hand corrections and variables use x, y and z.
