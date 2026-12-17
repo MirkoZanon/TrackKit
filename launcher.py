@@ -160,26 +160,40 @@ LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/Laun
 MAC_SCRIPT = r"""#!/bin/bash
 # TrackKit launcher – created by TrackKit (Home → Create app icon).
 # Starts TrackKit in the background (or just opens its window if it is already running).
+# If something must be installed or repaired first, it opens start.command in a Terminal window so you can see it.
 APP_DIR={app_dir}
 PORT={port}
 LOG={log}
+OKVER='import sys; sys.exit(0 if (3,10) <= sys.version_info[:2] <= (3,14) else 1)'
 if [ ! -f "$APP_DIR/app.py" ]; then
   osascript -e 'display alert "TrackKit" message "The TrackKit folder was moved or deleted. Start it once with start.command in its new place, then create the icon again (Home → Create app icon)."'
   exit 1
 fi
 cd "$APP_DIR" || exit 1
-# first start, or new libraries to install: do it in a Terminal window so you can see it
-if [ ! -x .venv/bin/python ] || ! cmp -s requirements.txt .venv/requirements.installed; then
-  open -a Terminal "$APP_DIR/start.command"
-  exit 0
-fi
+mkdir -p "$(dirname "$LOG")"
+echo "--- $(date '+%Y-%m-%d %H:%M:%S') started from the TrackKit icon" >> "$LOG"
+setup() {{ echo "    setup needed: $1 - opening start.command" >> "$LOG"; open -a Terminal "$APP_DIR/start.command"; exit 0; }}
+# first start, a Python that is missing / unsuitable, or new libraries to install: do it where you can see it
+[ -x .venv/bin/python ] || setup "no environment yet"
+./.venv/bin/python -c "$OKVER" >/dev/null 2>&1 || setup "the environment's Python does not work"
+cmp -s requirements.txt .venv/requirements.installed || setup "libraries to install"
 # a git copy fetches the latest version, like start.command does
 if [ -d .git ] && command -v git >/dev/null 2>&1; then
   GIT_TERMINAL_PROMPT=0 git pull --ff-only --quiet >/dev/null 2>&1
-  if ! cmp -s requirements.txt .venv/requirements.installed; then open -a Terminal "$APP_DIR/start.command"; exit 0; fi
+  cmp -s requirements.txt .venv/requirements.installed || setup "libraries to install after the update"
 fi
-mkdir -p "$(dirname "$LOG")"
 nohup ./.venv/bin/python app.py --port "$PORT" >> "$LOG" 2>&1 &
+PID=$!
+# TrackKit stopped within a few seconds: tell you instead of doing nothing
+for i in 1 2 3 4 5 6 7 8; do
+  sleep 1
+  kill -0 "$PID" 2>/dev/null || break
+done
+if ! kill -0 "$PID" 2>/dev/null && ! curl -s -m 2 "http://127.0.0.1:$PORT/api/ping" >/dev/null 2>&1; then
+  MSG=$(tail -n 4 "$LOG" | tr '"\\' "'/" | cut -c1-300)
+  BTN=$(osascript -e "button returned of (display alert \"TrackKit could not start\" message \"Last lines of the log ($LOG):\n\n$MSG\" buttons {{\"Close\", \"Open start.command\"}} default button 2)" 2>/dev/null)
+  [ "$BTN" = "Open start.command" ] && open -a Terminal "$APP_DIR/start.command"
+fi
 exit 0
 """
 
@@ -226,22 +240,46 @@ def _win_pythonw() -> Path:
     return Path(sys.executable)
 
 
+# Windows: every launcher (icon, Start menu, the installed app's Start button, start at login) runs start.bat with
+# --quiet. start.bat checks Python and the libraries each time: when all is ready it starts TrackKit in the background
+# with no window; when something must be installed or repaired (e.g. after an update with new libraries, or a new
+# Python) it opens in a normal window so you see what happens. Before 0.3.0 the icon started Python directly, which
+# failed silently whenever the libraries were out of date.
+def _win_cmd() -> str:
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+
+
+def _win_start_args(extra: str = "") -> str:
+    return f'/c ""{APP_DIR / "start.bat"}" --quiet{(" " + extra) if extra else ""}"'
+
+
+def _win_lnk(path: str | Path, args: str, icon: bool = True) -> str:
+    ps = (
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(%s);"
+        "$s.TargetPath=%s;$s.Arguments=%s;$s.WorkingDirectory=%s;%s$s.WindowStyle=7;"
+        "$s.Description='TrackKit – view, check and clean pose-tracking data';$s.Save();Write-Output %s"
+    ) % (_psq(path), _psq(_win_cmd()), _psq(args), _psq(APP_DIR),
+         ("$s.IconLocation=%s;" % _psq(ICONS / "TrackKit.ico")) if icon else "", _psq(path))
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise OSError((r.stderr or "PowerShell could not create the shortcut").strip()[:300])
+    return str(path)
+
+
+def _win_folder(name: str) -> Path:
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                        f"[Environment]::GetFolderPath('{name}')"], capture_output=True, text=True, timeout=60)
+    return Path(r.stdout.strip())
+
+
 def _win_shortcuts(port: int) -> list[str]:
-    target = _win_pythonw()
     made = []
     for folder in ("Desktop", "Programs"):
-        ps = (
-            "$f=[Environment]::GetFolderPath('%s');"
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $f 'TrackKit.lnk'));"
-            "$s.TargetPath=%s;$s.Arguments=%s;$s.WorkingDirectory=%s;$s.IconLocation=%s;"
-            "$s.Description='TrackKit – view, check and clean pose-tracking data';$s.Save();"
-            "Write-Output (Join-Path $f 'TrackKit.lnk')"
-        ) % (folder, _psq(target), _psq(f'"{APP_DIR / "app.py"}" --port {int(port)}'), _psq(APP_DIR),
-             _psq(ICONS / "TrackKit.ico"))
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode == 0 and r.stdout.strip():
-            made.append(r.stdout.strip().splitlines()[-1])
+        try:
+            made.append(_win_lnk(_win_folder(folder) / "TrackKit.lnk", _win_start_args()))
+        except (OSError, subprocess.SubprocessError):
+            continue
     if not made:
         raise OSError("Windows did not allow creating the shortcuts.")
     try:
@@ -254,13 +292,21 @@ def _win_shortcuts(port: int) -> list[str]:
 def _win_url_scheme(port: int):
     """trackkit://start starts TrackKit (used by the installed app when TrackKit isn't running)."""
     import winreg  # noqa: PLC0415 - Windows only
-    target = _win_pythonw()
-    cmd = f'"{target}" "{APP_DIR / "app.py"}" --port {int(port)}'
+    cmd = f'"{_win_cmd()}" /c start "TrackKit" /min "{APP_DIR / "start.bat"}" --quiet'
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\trackkit") as k:
         winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:TrackKit")
         winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\trackkit\shell\open\command") as k:
         winreg.SetValueEx(k, "", 0, winreg.REG_SZ, cmd)
+
+
+def _win_has_url_scheme() -> bool:
+    try:
+        import winreg  # noqa: PLC0415 - Windows only
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\trackkit\shell\open\command"):
+            return True
+    except OSError:
+        return False
 
 
 def _linux_entry(port: int) -> list[str]:
@@ -315,11 +361,21 @@ def refresh_launchers(port: int, log: Path, version: str) -> list[str]:
     """After an update: give the Mac launcher icons you already have the new version / icon."""
     done = []
     if os.name == "nt":
+        mark = log.parent / "launchers.version"
         try:
+            if mark.exists() and mark.read_text(encoding="utf-8").strip() == version:
+                return done
             if shortcut_exists():
+                done += _win_shortcuts(port)           # (also the trackkit:// link of the installed app)
+            elif _win_has_url_scheme():
                 _win_url_scheme(port)
-        except OSError:
+            if autostart_enabled():
+                set_autostart(True, port, log)
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text(version, encoding="utf-8")
+        except (OSError, subprocess.SubprocessError):
             pass
+        return done
     if sys.platform != "darwin":
         return done
     for dest in (Path.home() / "Applications", Path.home() / "Desktop"):
@@ -330,7 +386,9 @@ def refresh_launchers(port: int, log: Path, version: str) -> list[str]:
                 with open(app / "Contents" / "Info.plist", "rb") as f:
                     old = plistlib.load(f)
                 same_icon = (ICONS / "TrackKit.icns").read_bytes() == (app / "Contents" / "Resources" / "TrackKit.icns").read_bytes()
-                if old.get("CFBundleShortVersionString") != version or not same_icon or "CFBundleURLTypes" not in old:
+                want = MAC_SCRIPT.format(app_dir=_q(APP_DIR), port=int(port), log=_q(log))
+                if (old.get("CFBundleShortVersionString") != version or not same_icon or "CFBundleURLTypes" not in old
+                        or script.read_text(encoding="utf-8", errors="ignore") != want):
                     _mac_bundle(dest, port, log, version)
                     done.append(str(app))
         except (OSError, ValueError, plistlib.InvalidFileException):
@@ -373,11 +431,7 @@ def set_autostart(on: bool, port: int, log: Path) -> bool:
                            "StandardOutPath": str(log), "StandardErrorPath": str(log)}, f)
         return True
     if os.name == "nt":
-        target = _win_pythonw()
-        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut(%s);$s.TargetPath=%s;$s.Arguments=%s;"
-              "$s.WorkingDirectory=%s;$s.WindowStyle=7;$s.Save()") % (
-            _psq(path), _psq(target), _psq(f'"{APP_DIR / "app.py"}" --port {int(port)} --no-browser'), _psq(APP_DIR))
-        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=60, check=True)
+        _win_lnk(path, _win_start_args(f"--port {int(port)} --no-browser"), icon=False)
         return True
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("[Desktop Entry]\nType=Application\nName=TrackKit (background)\n"

@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import math
 import re
+import warnings
 
 import numpy as np
 from scipy import interpolate as sint
@@ -453,20 +454,55 @@ def apply_manual(edits: list, X, Y, P, S, X0, Y0, Z=None, Z0=None) -> int:
     return c
 
 
-def run_pipeline(raw: dict, steps: list, manual: list, ctx: dict) -> dict:
-    """raw: {x, y, p} arrays (frames, tracks). Returns cleaned x, y, p, status and one report per step."""
+def _step_effect(Xb, Yb, Zb, Sb, X, Y, Z, S) -> dict:
+    """What one step did, in numbers: how far it moved points (that exist before and after), how many it
+    removed and how many it filled, and where it moved a point the most."""
+    with np.errstate(invalid="ignore"):
+        d = _dist(X - Xb, Y - Yb, None if Z is None else Z - Zb)
+    both = np.isfinite(d)
+    moved = both & (d > 1e-6)
+    out = {"moved": int(moved.sum()),
+           "removed": int((np.isfinite(Xb) & ~np.isfinite(X)).sum()),
+           "filled": int((~np.isfinite(Xb) & np.isfinite(X)).sum())}
+    if out["moved"]:
+        dm = np.where(moved, d, 0.0)
+        k = int(np.argmax(dm))
+        out.update(mean_move=float(d[moved].mean()), max_move=float(dm.flat[k]),
+                   max_frame=int(k // X.shape[1]), max_track=int(k % X.shape[1]))
+    else:
+        out.update(mean_move=0.0, max_move=0.0)
+    return out
+
+
+def run_pipeline(raw: dict, steps: list, manual: list, ctx: dict, stop_after: str | None = None) -> dict:
+    """raw: {x, y, p} arrays (frames, tracks). Returns cleaned x, y, p, status and one report per step.
+    stop_after: a step id – stop right after that step (no later steps, no hand corrections) and also return the
+    data just before it ("before"): used to compare what one step does."""
     X0, Y0, P0, Z0 = raw["x"], raw["y"], raw["p"], raw.get("z")
     X, Y, P = X0.copy(), Y0.copy(), P0.copy()
     Z = Z0.copy() if Z0 is not None else None
     S = np.where(np.isfinite(X0) & np.isfinite(Y0), 0, MISSING).astype(np.uint8)
     reports = []
+    before = None
     for st in steps:
         if not st.get("on", True):
             reports.append({"id": st.get("id"), "off": True, "changed": 0, "text": "switched off"})
+            if stop_after and st.get("id") == stop_after:
+                before = {"x": X.copy(), "y": Y.copy(), "z": None if Z is None else Z.copy(), "p": P.copy(), "s": S.copy()}
+                break
             continue
+        Xb, Yb, Sb = X.copy(), Y.copy(), S.copy()
+        Zb = None if Z is None else Z.copy()
+        Pb = P.copy() if stop_after else None
         r = apply_step(st, X, Y, P, S, ctx, Z)
         r["id"] = st.get("id")
+        r.update(_step_effect(Xb, Yb, Zb, Sb, X, Y, Z, S))
         reports.append(r)
+        if stop_after and st.get("id") == stop_after:
+            before = {"x": Xb, "y": Yb, "z": Zb, "p": Pb, "s": Sb}
+            break
+    if stop_after:
+        return {"x": X, "y": Y, "z": Z, "p": P, "s": S, "reports": reports, "manual": 0, "before": before}
     nman = apply_manual(manual, X, Y, P, S, X0, Y0, Z, Z0)
     return {"x": X, "y": Y, "z": Z, "p": P, "s": S, "reports": reports, "manual": nman}
 
@@ -558,6 +594,207 @@ def suggest(rows: list, has_p: bool, thr: float, fps: float | None) -> list:
     steps.append({"type": "interpolate", "params": {"method": "linear", "max_gap": max(3, gap)}})
     steps.append({"type": "smooth", "params": {"method": "savgol", "window": 5 if (fps or 30) < 40 else 7, "order": 2}})
     return steps
+
+
+# ============================================================================ diagnosis (plain words + what to do)
+def _names(items, k=4):
+    items = list(items)
+    more = len(items) - k
+    return ", ".join(items[:k]) + (f" and {more} more" if more > 0 else "")
+
+
+def find_swaps(X, Y, individuals, bodyparts, min_ratio=0.5):
+    """Frames where two animals seem to swap identities: each animal's centre lands right where the OTHER one was
+    in the previous frame, and much farther from where it was itself. Returns [{frame, a, b, score}]."""
+    nb, ni = len(bodyparts), len(individuals)
+    if ni < 2 or not nb:
+        return []
+    n = X.shape[0]
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        cx = np.stack([np.nanmean(X[:, i * nb:(i + 1) * nb], axis=1) for i in range(ni)], axis=1)
+        cy = np.stack([np.nanmean(Y[:, i * nb:(i + 1) * nb], axis=1) for i in range(ni)], axis=1)
+    out = []
+    if n < 3:
+        return out
+    with np.errstate(invalid="ignore"):
+        step = np.hypot(np.diff(cx, axis=0), np.diff(cy, axis=0))
+    typ = np.nanmedian(step) if np.isfinite(step).any() else np.nan
+    if not np.isfinite(typ):
+        return out
+    for a in range(ni):
+        for b in range(a + 1, ni):
+            with np.errstate(invalid="ignore"):
+                same = np.hypot(cx[1:, a] - cx[:-1, a], cy[1:, a] - cy[:-1, a]) + np.hypot(cx[1:, b] - cx[:-1, b], cy[1:, b] - cy[:-1, b])
+                cross = np.hypot(cx[1:, a] - cx[:-1, b], cy[1:, a] - cy[:-1, b]) + np.hypot(cx[1:, b] - cx[:-1, a], cy[1:, b] - cy[:-1, a])
+                sep = np.hypot(cx[:-1, a] - cx[:-1, b], cy[:-1, a] - cy[:-1, b])
+                m = np.isfinite(same) & np.isfinite(cross) & (cross < min_ratio * same) & (same > max(8 * typ, 10)) & (sep > 4 * typ)
+            for i in np.flatnonzero(m):
+                out.append({"frame": int(i + 1), "a": individuals[a], "b": individuals[b],
+                            "score": float(same[i] / max(cross[i], 1e-6))})
+    out.sort(key=lambda e: e["frame"])
+    return out[:500]
+
+
+def diagnose(q: dict, X, Y, P, tracks, individuals, bodyparts, has_p: bool, thr: float, fps, size=None, edges=None,
+             Z=None, steps=None) -> dict:
+    """What looks wrong with the tracking, in plain words, each with why it matters and what to do – usually a
+    step to add with one click. q: the result of check() on the original data. steps: the current recipe (to say
+    what is already taken care of)."""
+    n, T = X.shape
+    have = {st.get("type") for st in (steps or []) if st.get("on", True)}
+    rows = q["tracks"]
+    F = []
+
+    def add(level, key, title, detail, why="", fix=None, frame=None, tracks_=None):
+        F.append({"level": level, "key": key, "title": title, "detail": detail, "why": why, "fix": fix,
+                  "frame": frame, "tracks": tracks_ or [], "done": bool(fix and all(s["type"] in have for s in fix["steps"]))})
+
+    def first_event(kind, ts=None):
+        for e in q["events"]:
+            if e["type"] == kind and (ts is None or e["track"] in ts):
+                return e["start"]
+        return None
+    gap_default = max(3, int(round((fps or 30) / 3)))
+
+    # 1) unsure points (low likelihood)
+    if has_p:
+        low = sorted(((r["low"], k) for k, r in enumerate(rows) if r["low"] > 0.05), reverse=True)
+        lost = [k for v, k in low if v > 0.5]
+        if low:
+            lvl = "bad" if lost or np.mean([r["low"] for r in rows]) > 0.25 else "warn"
+            add(lvl, "low", f"Unsure points: {len(low)} of {T} points are often below likelihood {thr:g}",
+                "Most unsure: " + _names([f"{tracks[k]} {v:.0%}" for v, k in low]) + ".",
+                "The tracker itself is not sure where these points are – their positions are often wrong. Remove them "
+                "and fill the short gaps from the frames around.",
+                {"label": "Add: likelihood filter + fill short gaps",
+                 "steps": [{"type": "likelihood", "params": {"threshold": thr}},
+                           {"type": "interpolate", "params": {"method": "linear", "max_gap": gap_default}}]},
+                first_event("gap", {k for _, k in low}), [tracks[k] for _, k in low])
+        if lost:
+            add("bad", "lost", f"Almost never found: {_names([tracks[k] for k in lost])}",
+                "These points are unsure in more than half of the frames.",
+                "Cleaning can't invent them. Don't base results on them, or improve the tracking model: label more "
+                "frames where they are hard to see (TrackKit's ④ Save → frames for DeepLabCut picks such frames).",
+                None, first_event("gap", set(lost)), [tracks[k] for k in lost])
+    else:
+        add("info", "nop", "This file has no likelihood",
+            "The tracker did not say how sure it was, so unsure points can only be found by their movement.",
+            "Jumps, the skeleton check and the speed limit do the work here.")
+
+    # 2) missing points
+    miss = sorted(((r["missing"], k) for k, r in enumerate(rows) if r["missing"] > 0.05), reverse=True)
+    if miss:
+        add("warn" if max(v for v, _ in miss) < 0.3 else "bad", "missing",
+            f"Missing positions: {len(miss)} point{'s' if len(miss) > 1 else ''} without a position in many frames",
+            "Most missing: " + _names([f"{tracks[k]} {v:.0%}" for v, k in miss]) + ".",
+            "Short gaps can be filled from the frames before and after; long gaps should stay empty.",
+            {"label": f"Add: fill gaps up to {gap_default} frames", "steps": [{"type": "interpolate", "params": {"method": "linear", "max_gap": gap_default}}]},
+            first_event("gap", {k for _, k in miss}), [tracks[k] for _, k in miss])
+
+    # 3) long gaps
+    longg = [(r["longest_gap"], k) for k, r in enumerate(rows) if r["longest_gap"] > max(30, 2 * (fps or 15))]
+    if longg:
+        g, k = max(longg)
+        add("info", "longgap", f"Long gaps: up to {g} frames" + (f" ({g / fps:.1f} s)" if fps else "") + f" in {tracks[k]}",
+            f"{len(longg)} point{'s' if len(longg) > 1 else ''} have gaps longer than " + (f"{max(30, 2 * fps):.0f} frames." if fps else "30 frames."),
+            "Filling such long gaps would be guessing: TrackKit leaves them empty (the interpolation only fills gaps up "
+            "to the length you set). Check on the video whether the animal was hidden or out of view.")
+
+    # 4) jumps
+    jumps = sorted(((r["jumps"], k) for k, r in enumerate(rows) if r["jumps"] > 0), reverse=True)
+    njump = sum(v for v, _ in jumps)
+    if njump:
+        typ = [r["p95_step"] for r in rows if r.get("p95_step")]
+        md = round(max(float(np.median(typ)) * 4 if typ else 25, 8), 1)
+        lvl = "bad" if njump > 0.01 * n * T else "warn"
+        add(lvl, "jumps", f"Jumps: {njump:,} times a point leaps much farther than it normally moves",
+            "Most: " + _names([f"{tracks[k]} {v:,}" for v, k in jumps]) + ".",
+            "A point that jumps away for a frame or two is usually the tracker grabbing the wrong spot (another body "
+            "part, the other animal, a reflection). It makes speed and distance far too high.",
+            {"label": f"Add: jump filter (more than {md:g} px from its neighbours)", "steps": [{"type": "jumps", "params": {"window": 7, "max_dist": md}}]},
+            first_event("jump", {k for _, k in jumps}), [tracks[k] for _, k in jumps])
+
+    # 5) jitter (positions shake from frame to frame)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        jit = np.abs(X[1:-1] - (X[:-2] + X[2:]) / 2) + np.abs(Y[1:-1] - (Y[:-2] + Y[2:]) / 2)
+        jt = np.nanmedian(jit, axis=0) if n > 2 else np.full(T, np.nan)
+        stp = np.nanmedian(step_lengths(X, Y, Z), axis=0)
+    shaky = [k for k in range(T) if np.isfinite(jt[k]) and np.isfinite(stp[k]) and jt[k] > 0.8 and jt[k] > 0.6 * stp[k]]
+    if shaky:
+        w = 5 if (fps or 30) < 40 else 7
+        add("warn", "jitter", f"Shaky positions: {len(shaky)} point{'s' if len(shaky) > 1 else ''} wobble from frame to frame",
+            f"Typical wobble about {np.nanmedian(jt[shaky]):.1f} px per frame, about as much as they really move – "
+            + _names([tracks[k] for k in shaky]) + ".",
+            "Wobble adds fake movement: speeds and distance travelled come out too high. Light smoothing removes it "
+            "and keeps real movements.",
+            {"label": f"Add: smoothing (Savitzky–Golay, {w} frames)", "steps": [{"type": "smooth", "params": {"method": "savgol", "window": w, "order": 2}}]},
+            None, [tracks[k] for k in shaky])
+
+    # 6) skeleton lengths (swapped / mislabelled body parts)
+    nlen = sum(1 for e in q["events"] if e["type"] == "length")
+    if nlen:
+        pairs = {}
+        for e in q["events"]:
+            if e["type"] == "length":
+                key = f"{tracks[e['track']]}–{tracks[e['track2']]}"
+                pairs[key] = pairs.get(key, 0) + (e["end"] - e["start"] + 1)
+        top = sorted(pairs.items(), key=lambda kv: -kv[1])
+        add("warn", "length", f"Odd body proportions: {nlen:,} stretches where two connected points are too far apart",
+            "Most: " + _names([f"{k} ({v:,} frames)" for k, v in top]) + ".",
+            "Usually one of the two points sits on the wrong body part (e.g. left and right swapped). The skeleton "
+            "check removes the point that does not fit.",
+            {"label": "Add: skeleton check", "steps": [{"type": "skeleton", "params": {"k": 6.0, "min_tol": 10.0}}]},
+            first_event("length"))
+    elif not edges:
+        add("info", "noskel", "No skeleton set",
+            "Without lines between body parts TrackKit can't check body proportions.",
+            "Set it in Display → Skeleton (or use the file's / DeepLabCut config's skeleton).")
+
+    # 7) outside the video frame
+    if size:
+        W, H = size
+        with np.errstate(invalid="ignore"):
+            out = (X < -2) | (Y < -2) | (X > W + 2) | (Y > H + 2)
+        nout = int(out.sum())
+        if nout:
+            f0 = int(np.flatnonzero(out.any(axis=1))[0])
+            add("warn", "bounds", f"Outside the picture: {nout:,} positions are outside the video frame",
+                "Points can't really be outside the camera picture.",
+                "These are tracking errors; they distort positions and distances.",
+                {"label": "Add: remove points outside the frame", "steps": [{"type": "bounds", "params": {"use_video": True}}]},
+                f0)
+
+    # 8) identity swaps between animals
+    sw = find_swaps(X, Y, individuals, bodyparts)
+    if sw:
+        e = sw[0]
+        nxt = next((x["frame"] for x in sw[1:] if {x["a"], x["b"]} == {e["a"], e["b"]}), n)
+        add("bad", "swap", f"Identity swaps: animals seem to swap names {len(sw)} time{'s' if len(sw) > 1 else ''}",
+            "First at frame " + str(e["frame"]) + f": {e['a']} and {e['b']}. Others: " + (", ".join(str(x["frame"]) for x in sw[1:8]) or "none") + ".",
+            "After a swap every measure of one animal belongs to the other. Look at the frame: if they really swap, "
+            "add a swap step from there to where they swap back.",
+            {"label": f"Add: swap {e['a']} ⇄ {e['b']} from frame {e['frame']}",
+             "steps": [{"type": "swap", "params": {"a": e["a"], "b": e["b"], "start": e["frame"], "end": max(e["frame"], nxt - 1)}}]},
+            e["frame"])
+
+    # 9) other things that help
+    if not fps:
+        add("info", "fps", "Frame rate unknown", "Times are shown in frames and speeds per frame.",
+            "Set it in ③ Variables → Units (or open the video).")
+
+    order = {"bad": 0, "warn": 1, "info": 2}
+    F.sort(key=lambda f: (order[f["level"]], f["done"]))
+    nbad = sum(f["level"] == "bad" for f in F)
+    nwarn = sum(f["level"] == "warn" for f in F)
+    if nbad:
+        verdict = ("bad", "The tracking has serious problems – clean it before using the results, and look at the frames shown.")
+    elif nwarn:
+        verdict = ("warn", "Usable tracking, but it needs cleaning – the steps suggested below fix most of it.")
+    else:
+        verdict = ("ok", "Good tracking: nothing serious found.")
+    return {"findings": F, "verdict": verdict[1], "level": verdict[0], "swaps": sw}
 
 
 # ============================================================================ variables

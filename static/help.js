@@ -34,14 +34,20 @@ const HELP = [
     <ol>
       <li><b>Open a folder</b> (or one file). TrackKit searches it and its subfolders for tracking files and matches each one with its
         video by name. Click a row to open it.</li>
-      <li><b>① Check</b>: a quality table per body part and a list of problems (unsure points, gaps, jumps, odd skeleton lengths).
-        Problems are red on the timeline; click one to go there. <kbd>[</kbd> <kbd>]</kbd> jump to the previous / next problem.</li>
-      <li><b>② Clean</b>: build a recipe of steps (or let TrackKit suggest one). Each step says how many points it changed.
+      <li><b>① Check</b>: TrackKit says in plain words what is wrong with the tracking, why it matters and what to do – <b>▶ Show me</b>
+        goes to an example, <b>＋</b> adds the fix to the recipe. Below: a quality table per body part and every single problem (red on the
+        timeline). <kbd>[</kbd> <kbd>]</kbd> jump to the previous / next problem.</li>
+      <li><b>② Clean</b>: build a recipe of steps (or let TrackKit suggest one). Each step says how many points it removed, filled or moved.
+        <b>👁 Compare</b> shows the data just before and just after one step – change its settings and watch it change.
         Fix single frames by hand with <b>✎ Correct</b>.</li>
       <li><b>③ Variables</b>: speed, distances, angles, body centre, zones, formulas.</li>
       <li><b>④ Save</b>: cleaned data (same format as the original), the variables, and a report that lists every change.
         The same recipe can be applied to all other files of the folder.</li>
     </ol>
+    <p><b>What am I looking at?</b> The label at the top left of the video always says it: <i>Original</i> (as in the file), <i>Cleaned</i>
+      (after your recipe) or <i>Both</i> (grey ring = original, coloured dot = cleaned). While you compare a step, these become
+      <i>Before</i> / <i>After</i> / <i>Before + after</i> of that step, and a bar under the video says what the step changed.
+      The zoom stays where you put it when you move through the frames; double-click or ⤢ to see the whole picture again.</p>
     <p>Your original files are <b>never changed</b>. Everything TrackKit writes goes to a folder called <code>trackkit</code> next to
       the data: your work (recipe, corrections, settings – saved automatically, reloaded next time) and what you save.</p>
     <h4>Keys</h4>
@@ -107,6 +113,10 @@ const HELP = [
     <p>“Applies to” limits a step to some body parts – e.g. a stricter likelihood filter for the tail tip.</p>
     <p><b>Hand corrections</b> are applied after all steps and always win. Turn on <b>✎ Correct</b>, then drag a point, press <kbd>Delete</kbd>
       to remove it, <kbd>R</kbd> to give it its original position back, or click on the video to place the selected point where it was missing.</p>
+    <p><b>👁 Compare</b> (on every step, and on automatically when you add a step or change its settings): the video and the plots show the
+      data just <b>before</b> this step in grey and just <b>after</b> it in colour, the bar under the video says how many points it removed,
+      filled or moved (on average and at most), and <b>⇢ biggest change</b> goes to the frame where it moved a point the most. Later steps and
+      hand corrections are left out, so you see exactly what this step does. <b>✕ Stop comparing</b> brings back Original / Cleaned.</p>
     <div class="eg">Tip: look at the <i>speed</i> plot of a point before and after – jumps are tall spikes; good cleaning removes them without
       flattening real fast movements.</div>` },
 

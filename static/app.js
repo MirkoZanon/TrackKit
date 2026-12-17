@@ -83,9 +83,12 @@ const vframe = (i) => (S.meta && S.meta.frames ? S.meta.frames[i] : i);
 const thr = () => +S.settings.likelihood_threshold;
 
 // data access
-const RX = (i, t) => S.raw[(i * S.T + t) * 3], RY = (i, t) => S.raw[(i * S.T + t) * 3 + 1], RP = (i, t) => S.raw[(i * S.T + t) * 3 + 2];
-const CX = (i, t) => S.clean[(i * S.T + t) * 2], CY = (i, t) => S.clean[(i * S.T + t) * 2 + 1];
-const ST = (i, t) => S.st[i * S.T + t];
+// While one step is compared (S.cmp), "original" means the data just BEFORE that step and "cleaned" the data
+// just AFTER it – so every view, plot and number shows exactly what that one step does.
+const RB = () => (S.cmp ? S.cmp.before : S.raw), CB = () => (S.cmp ? S.cmp.after : S.clean);
+const RX = (i, t) => RB()[(i * S.T + t) * 3], RY = (i, t) => RB()[(i * S.T + t) * 3 + 1], RP = (i, t) => RB()[(i * S.T + t) * 3 + 2];
+const CX = (i, t) => CB()[(i * S.T + t) * 2], CY = (i, t) => CB()[(i * S.T + t) * 2 + 1];
+const ST = (i, t) => (S.cmp ? S.cmp.st : S.st)[i * S.T + t];
 const ptX = (i, t, raw) => raw ? RX(i, t) : CX(i, t);
 const ptY = (i, t, raw) => raw ? RY(i, t) : CY(i, t);
 const indOf = (t) => Math.floor(t / S.nb), bpOf = (t) => t % S.nb;
@@ -187,6 +190,7 @@ async function loadDataset(id) {
   try {
     const d = await api("/api/load", { id });
     const m = d.meta;
+    S.cmp = null; S.cmpWant = null; S.modeBeforeCmp = null;
     S.sid = id; S.meta = m; S.n = m.n; S.tracks = m.tracks; S.T = m.tracks.length; S.nb = m.bodyparts.length;
     const st = m.state || {};
     S.steps = st.steps || []; S.varDefs = st.variables || []; S.calib = st.calib || {};
@@ -294,7 +298,9 @@ function selectTrack(t) {
 
 // ============================================================================ viewer
 const VC = $("#vcanvas"), vctx = VC.getContext("2d");
-const VIEW = { s: 1, ox: 0, oy: 0, fitted: false };
+// VIEW: how the picture is placed in the viewer (zoom s, offset ox/oy). atFit = still showing the whole picture:
+// a change of the viewer's size then fits it again; once you zoomed or moved, your zoom and position are kept.
+const VIEW = { s: 1, ox: 0, oy: 0, fit: 0, atFit: true, W: 0, H: 0 };
 S.frameCache = new Map(); S.inflight = new Map(); S.lastImg = null;
 let DPR = window.devicePixelRatio || 1;
 function resizeCanvas(cv) {
@@ -315,7 +321,17 @@ function fitView() {
   const W = VC.width / DPR, H = VC.height / DPR, [x0, y0, x1, y1] = world();
   const s = Math.min(W / (x1 - x0), (H - 34) / (y1 - y0)) * 0.98;
   VIEW.s = s; VIEW.ox = (W - (x1 - x0) * s) / 2 - x0 * s; VIEW.oy = 34 + (H - 34 - (y1 - y0) * s) / 2 - y0 * s; VIEW.fit = s;
+  VIEW.atFit = true; VIEW.W = W; VIEW.H = H;
   $("#zoomPct").textContent = "fit";
+}
+function keepView() {   // the viewer changed size: keep your zoom and the spot in the middle
+  const W = VC.width / DPR, H = VC.height / DPR;
+  if (VIEW.atFit || !VIEW.fit || !VIEW.W) { fitView(); return; }
+  const rel = VIEW.s / VIEW.fit;
+  const cx = (VIEW.W / 2 - VIEW.ox) / VIEW.s, cy = (VIEW.H / 2 - VIEW.oy) / VIEW.s;
+  const [x0, y0, x1, y1] = world();
+  VIEW.fit = Math.min(W / (x1 - x0), (H - 34) / (y1 - y0)) * 0.98;
+  VIEW.s = VIEW.fit * rel; VIEW.ox = W / 2 - cx * VIEW.s; VIEW.oy = H / 2 - cy * VIEW.s; VIEW.W = W; VIEW.H = H;
 }
 // "Align to the animal": the picture is turned around the centre point so that the animal faces up.
 // S.ego = { ox, oy, cos, sin, cx, cy } for the frame shown (null = normal view)
@@ -343,7 +359,7 @@ function updateEgo() {
 }
 function zoomAt(f, sx, sy) {
   const ns = clamp(VIEW.s * f, VIEW.fit * 0.5, VIEW.fit * 40);
-  VIEW.ox = sx - (sx - VIEW.ox) * ns / VIEW.s; VIEW.oy = sy - (sy - VIEW.oy) * ns / VIEW.s; VIEW.s = ns;
+  VIEW.ox = sx - (sx - VIEW.ox) * ns / VIEW.s; VIEW.oy = sy - (sy - VIEW.oy) * ns / VIEW.s; VIEW.s = ns; VIEW.atFit = false;
   $("#zoomPct").textContent = Math.round(VIEW.s / VIEW.fit * 100) + "%";
   drawViewer();
 }
@@ -452,6 +468,20 @@ function drawOverlay(c) {
   // trails
   if (+d.trail > 0) {
     const L = Math.min(+d.trail, 3000), a0 = Math.max(0, i - L);
+    if (mode === "both") {                           // the original / "before" path in grey, under the coloured one
+      c.strokeStyle = "rgba(225,230,235,.75)"; c.lineWidth = Math.max(1, sz * 0.3); c.setLineDash([4, 3]);
+      for (const t of vis) {
+        c.beginPath(); let pen = false;
+        for (let k = a0; k <= i; k++) {
+          const x = RX(k, t), y = RY(k, t);
+          if (!isFinite(x)) { pen = false; continue; }
+          const [sx, sy] = toScr(x, y);
+          if (pen) c.lineTo(sx, sy); else { c.moveTo(sx, sy); pen = true; }
+        }
+        c.stroke();
+      }
+      c.setLineDash([]);
+    }
     for (const t of vis) {
       c.strokeStyle = colorOf(t); c.lineWidth = Math.max(1, sz * 0.35);
       const NB = 8;
@@ -608,7 +638,7 @@ VC.addEventListener("pointermove", (e) => {
   if (drag.zone) { S.zoneDraw.b = toWorld(sx, sy); drawViewer(); return; }
   if (drag.pan) {
     if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 3) drag.moved = true;
-    VIEW.ox = drag.ox + e.clientX - drag.x; VIEW.oy = drag.oy + e.clientY - drag.y;
+    VIEW.ox = drag.ox + e.clientX - drag.x; VIEW.oy = drag.oy + e.clientY - drag.y; VIEW.atFit = false;
     $("#viewer").classList.add("panning"); drawViewer(); return;
   }
   const [x, y] = toWorld(sx, sy), k = (S.frame * S.T + drag.t) * 2;
@@ -628,12 +658,77 @@ VC.addEventListener("wheel", (e) => {
 }, { passive: false });
 VC.addEventListener("dblclick", () => { if (!S.editing) { fitView(); drawViewer(); } });
 
-$$("#viewMode button").forEach((b) => (b.onclick = () => {
-  S.mode = b.dataset.v; $$("#viewMode button").forEach((x) => x.classList.toggle("on", x === b)); drawAll();
-}));
+function setMode(m) {
+  S.mode = m; $$("#viewMode button").forEach((x) => x.classList.toggle("on", x.dataset.v === m));
+  updateViewLabels(); drawAll();
+}
+$$("#viewMode button").forEach((b) => (b.onclick = () => setMode(b.dataset.v)));
+// Always say in words what the viewer and the plots show
+function updateViewLabels() {
+  if (!S.meta) return;
+  const c = S.cmp, nSteps = (S.steps || []).filter((x) => x.on !== false).length, nMan = (S.manual || []).length;
+  const names = c ? { clean: "After", raw: "Before", both: "Before + after" } : { clean: "Cleaned", raw: "Original", both: "Both" };
+  $$("#viewMode button").forEach((b) => (b.textContent = names[b.dataset.v]));
+  $("#viewMode").title = c ? `Comparing step ${c.k + 1}: before or after it` : "Original data (as in the file) or cleaned data (after your recipe)";
+  const recipe = nSteps || nMan ? `after your recipe (${nSteps} step${nSteps === 1 ? "" : "s"}${nMan ? ` + ${nMan} hand correction${nMan === 1 ? "" : "s"}` : ""})` : "no cleaning yet – same as the original";
+  let txt;
+  if (c) txt = S.mode === "clean" ? `<b>After step ${c.k + 1}</b> · ${esc(c.title)}` : S.mode === "raw" ? `<b>Before step ${c.k + 1}</b> · ${esc(c.title)}`
+    : `<b>Step ${c.k + 1} · ${esc(c.title)}</b>: <i class="lgd before"></i> before · <i class="lgd after"></i> after`;
+  else txt = S.mode === "clean" ? `<b>Cleaned data</b> · ${recipe}` : S.mode === "raw" ? "<b>Original data</b> · exactly as in the file"
+    : `<b>Original + cleaned</b>: <i class="lgd before"></i> original · <i class="lgd after"></i> cleaned`;
+  $("#vlabel").innerHTML = txt;
+  $("#vlabel").classList.toggle("cmp", !!c);
+  $("#plotLegend").innerHTML = c ? `<i class="lg raw"></i><b>before</b> step ${c.k + 1}` : '<i class="lg raw"></i>original';
+  $("#plotLegend2").innerHTML = c ? `<i class="lg clean"></i><b>after</b> step ${c.k + 1}` : '<i class="lg clean"></i>cleaned';
+  const bar = $("#cmpBar");
+  bar.classList.toggle("hidden", !c);
+  if (c) {
+    const f = c.info || {};
+    const bits = [];
+    if (f.removed) bits.push(`${f.removed.toLocaleString()} removed`);
+    if (f.filled) bits.push(`${f.filled.toLocaleString()} filled`);
+    if (f.moved) bits.push(`${f.moved.toLocaleString()} moved, on average ${fmtNum(f.mean_move)} ${S.meta.coord_unit || "px"} (at most ${fmtNum(f.max_move)})`);
+    $("#cmpText").innerHTML = `<b>Comparing step ${c.k + 1} · ${esc(c.title)}</b> – ${f.off ? "switched off: it changes nothing" : bits.length ? bits.join(" · ") : "it changes nothing in this data"}`;
+    $("#cmpMax").classList.toggle("hidden", !f.moved);
+  }
+  $$(".step").forEach((el) => el.classList.toggle("comparing", !!c && el.dataset.id === c.id));
+  $$(".step .scmp").forEach((b) => b.classList.toggle("on", !!c && b.closest(".step").dataset.id === c.id));
+}
+async function startCompare(id, quiet = false) {
+  const k = S.steps.findIndex((x) => x.id === id);
+  if (k < 0 || !S.sid) { stopCompare(); return; }
+  if (S.editing) setEditing(false);
+  try {
+    const b = await apiBin(`/api/compare/${S.sid}?` + qs({ step: id }));
+    const nT = S.n * S.T, wasCmp = !!S.cmp;
+    S.cmp = { id, k, title: STEP_UI[S.steps[k].type].title, info: JSON.parse(b.headers.get("X-Compare") || "{}"),
+      before: new Float32Array(b.buf, 0, nT * 3), after: new Float32Array(b.buf, nT * 12, nT * 2), st: new Uint8Array(b.buf, nT * 20, nT) };
+    S.speedCache = null;
+    if (!wasCmp) { S.modeBeforeCmp = S.mode; if (S.mode !== "both") { setMode("both"); return; } }
+    updateViewLabels(); drawAll();
+    if (!quiet && !wasCmp) toast(`Comparing step ${k + 1}: grey = before it, colour = after it. Change its settings and watch.`, false, 5000);
+  } catch (e) { toast(e.message, true); }
+}
+function stopCompare() {
+  if (!S.cmp) return;
+  S.cmp = null; S.speedCache = null;
+  if (S.modeBeforeCmp) { const m = S.modeBeforeCmp; S.modeBeforeCmp = null; setMode(m); return; }
+  updateViewLabels(); drawAll();
+}
+function gotoBiggest(info) {
+  if (!info || info.max_frame == null) return;
+  stopPlay();
+  if (info.max_track !== S.sel) selectTrack(info.max_track);
+  if (!S.visible.has(info.max_track)) { S.visible.add(info.max_track); renderPoints(); }
+  zoomPlotTo(Math.max(0, info.max_frame - 30), Math.min(S.n - 1, info.max_frame + 30));
+  setFrame(info.max_frame, true); drawPlots();
+}
+$("#cmpStop").onclick = () => { S.cmpWant = null; stopCompare(); };
+$("#cmpMax").onclick = () => gotoBiggest(S.cmp && S.cmp.info);
 function setEditing(on) {
+  if (on && S.cmp) stopCompare();
   S.editing = on; $("#btnEdit").classList.toggle("on", on); $("#viewer").classList.toggle("editing", on);
-  if (on && S.mode === "raw") $$("#viewMode button")[0].click();
+  if (on && S.mode === "raw") setMode("clean");
   hint(on ? "Correcting: drag a point · click where a missing point should be (selected point) · Delete = remove · R = restore · E = stop" : "");
 }
 $("#btnEdit").onclick = () => setEditing(!S.editing);
@@ -644,7 +739,7 @@ async function sendManual(add, extra = {}) {
     const d = await api(`/api/manual/${S.sid}`, { add, ...extra });
     applyReports(d); S.manual = d.manual;
     await fetchClean(); await fetchVars();
-    renderManual(); renderStepResults(); drawAll();
+    renderManual(); renderStepResults(); updateViewLabels(); drawAll();
   } catch (e) { toast(e.message, true); }
 }
 function manualKey(action) {
@@ -970,7 +1065,7 @@ async function runCheck() {
     const bin = atob(q.perframe), pf = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) pf[i] = bin.charCodeAt(i);
     q.pf = pf; S.quality = q; S.events = q.events;
-    renderQuality(); renderEvents(); renderPoints(); drawTimeline(); updateProbHere();
+    renderDiagnosis(); renderQuality(); renderEvents(); renderPoints(); drawTimeline(); updateProbHere();
   } catch (e) { toast(e.message, true); }
 }
 const runCheckSoon = debounce(runCheck, 350);
@@ -992,6 +1087,52 @@ function renderQuality() {
       <td>${cell(r.longest_gap, (fps() || 30) * 1, (fps() || 30) / 5, (v) => r.longest_gap_s != null ? r.longest_gap_s.toFixed(2) + " s" : v + " fr")}</td></tr>`).join("") +
     "</tbody></table>";
   $$("#qTable tr[data-t]").forEach((tr) => (tr.onclick = () => selectTrack(+tr.dataset.t)));
+}
+// ---- what TrackKit found, in plain words, and what to do about it
+const LEVEL = { bad: ["⛔", "Serious"], warn: ["⚠", "Worth fixing"], info: ["ℹ", "Good to know"], ok: ["✓", "OK"] };
+function renderDiagnosis() {
+  const g = S.quality && S.quality.diagnosis, el = $("#diag");
+  if (!g) { el.innerHTML = ""; return; }
+  const F = g.findings;
+  el.innerHTML = `<div class="dverdict lv-${g.level}"><span class="dic">${LEVEL[g.level][0]}</span><div><b>${esc(g.verdict)}</b>
+      <div class="small muted">Found in the original data. Each point below says why it matters and what to do.</div></div></div>` +
+    (F.length ? F.map((f, k) => `<div class="dfind lv-${f.level}${f.done ? " done" : ""}" data-k="${k}">
+      <div class="dt"><span class="dic">${f.done ? "✓" : LEVEL[f.level][0]}</span><b>${esc(f.title)}</b></div>
+      <div class="dd">${esc(f.detail)}</div>
+      ${f.why ? `<div class="dw">${esc(f.why)}</div>` : ""}
+      <div class="da">${f.frame != null ? `<button class="small dshow">▶ Show me (frame ${vframe(f.frame)})</button>` : ""}
+        ${f.fix ? (f.done ? `<span class="small ok">✓ Your recipe has this step – compare it in ② Clean</span>`
+          : `<button class="small primary dfix">＋ ${esc(f.fix.label.replace(/^Add: /, ""))}</button>`) : ""}</div></div>`).join("")
+      : `<p class="small muted">No problems found.</p>`);
+  el.querySelectorAll(".dfind").forEach((card) => {
+    const f = F[+card.dataset.k];
+    const sh = card.querySelector(".dshow");
+    if (sh) sh.onclick = () => {
+      stopPlay();
+      const t = f.tracks && f.tracks.length ? S.tracks.indexOf(f.tracks[0]) : -1;
+      if (t >= 0) { selectTrack(t); if (!S.visible.has(t)) { S.visible.add(t); renderPoints(); } }
+      zoomPlotTo(Math.max(0, f.frame - 40), Math.min(S.n - 1, f.frame + 40));
+      setFrame(f.frame, true); drawPlots(); drawTimeline();
+    };
+    const fx = card.querySelector(".dfix");
+    if (fx) fx.onclick = () => addFix(f);
+  });
+}
+const STEP_RANK = ["swap", "likelihood", "bounds", "jumps", "speed", "skeleton", "interpolate", "kalman", "smooth"];
+async function addFix(f) {
+  let first = null;
+  for (const x of f.fix.steps) {
+    if (x.type !== "swap" && S.steps.some((y) => y.type === x.type)) continue;     // already there: keep yours
+    const st = { id: uid(), type: x.type, on: true, tracks: "all", params: { ...(S.sys.step_defaults[x.type] || {}), ...x.params } };
+    let at = S.steps.findIndex((y) => STEP_RANK.indexOf(y.type) > STEP_RANK.indexOf(x.type)); if (at < 0) at = S.steps.length;
+    S.steps.splice(at, 0, st); if (!first) first = st;
+  }
+  if (!first) { toast("Your recipe already has these steps."); return; }
+  S.cmpWant = first.id;
+  renderSteps(); tabTo("clean"); await saveSteps();
+  const el = $(`.step[data-id="${first.id}"]`); if (el) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  runCheckSoon();
+  toast(`Added to the recipe (step ${S.steps.indexOf(first) + 1}). Grey = before it, colour = after it – change its settings and watch.`, false, 6000);
 }
 function filteredEvents() {
   const ty = $("#evType").value, sel = $("#evSel").checked;
@@ -1017,7 +1158,7 @@ function gotoEvent(e) {
 function updateProbHere() {
   if (!S.events) return;
   const here = S.events.filter((e) => e.start <= S.frame && e.end >= S.frame);
-  $("#probHere").textContent = here.length ? `⚠ ${here.length} problem${here.length > 1 ? "s" : ""} here: ${[...new Set(here.map((e) => S.tracks[e.track]))].slice(0, 3).join(", ")}` : "";
+  $("#probHere").textContent = $("#probHere").title = here.length ? `⚠ ${here.length} problem${here.length > 1 ? "s" : ""} here: ${[...new Set(here.map((e) => S.tracks[e.track]))].slice(0, 3).join(", ")}` : "";
 }
 function nextProblem(dir) {
   const ev = filteredEvents(); if (!ev.length) return;
@@ -1039,7 +1180,7 @@ $("#jumpN").onchange = runCheck;
 $("#btnSuggest").onclick = async () => {
   if (S.steps.length && !confirm("Replace your current cleaning recipe with the suggested one?")) return;
   const d = await api(`/api/suggest/${S.sid}`, { threshold: thr() });
-  S.steps = d.steps; renderSteps(); await saveSteps(); tabTo("clean");
+  stopCompare(); S.steps = d.steps; renderSteps(); await saveSteps(); tabTo("clean");
   toast("✨ A starting recipe was made from the check. Look at each step – everything can be changed.", false, 6000);
 };
 
@@ -1086,7 +1227,7 @@ function renderSteps() {
       or add steps yourself.</div>`;
   } else el.innerHTML = S.steps.map((st, k) => stepHtml(st, k)).join("");
   S.steps.forEach((st, k) => bindStep(st, k));
-  renderStepResults(); renderManual();
+  renderStepResults(); renderManual(); updateViewLabels();
 }
 function stepHtml(st, k) {
   const ui = STEP_UI[st.type], p = { ...(S.sys.step_defaults[st.type] || {}), ...(st.params || {}) };
@@ -1108,8 +1249,9 @@ function stepHtml(st, k) {
   const picker = st.type === "swap" ? "" : `<details><summary>Applies to: <b>${sel ? sel.map(esc).join(", ") : "all points"}</b></summary>
     <div class="trackpick">${S.meta.bodyparts.map((b) => `<label class="chk small"><input type="checkbox" data-bp="${esc(b)}" ${!sel || sel.includes(b) ? "checked" : ""}> ${esc(b)}</label>`).join("")}</div></details>`;
   const warnP = ui.needsP && !S.meta.has_likelihood ? '<div class="res"><span class="warn">This file has no likelihood – this step does nothing.</span></div>' : "";
-  return `<div class="step ${st.on === false ? "off" : ""}" data-k="${k}">
+  return `<div class="step ${st.on === false ? "off" : ""}" data-k="${k}" data-id="${st.id}">
     <div class="sh"><span class="num">${k + 1}</span><span class="ttl">${ui.title}</span><span class="info" data-help="step_${st.type}" title="">i</span><span class="spacer"></span>
+      <button class="small scmp" title="Compare: show the data before and after this step (in the video and the plots)">👁 Compare</button>
       <label class="chk small" title="Switch this step on / off"><input type="checkbox" class="son" ${st.on !== false ? "checked" : ""}></label>
       <button class="ghost sup" title="Move up" ${k === 0 ? "disabled" : ""}>↑</button><button class="ghost sdown" title="Move down" ${k === S.steps.length - 1 ? "disabled" : ""}>↓</button>
       <button class="ghost sdel" title="Remove this step">✕</button></div>
@@ -1130,15 +1272,20 @@ function bindStep(st, k) {
       if (ui.params.some((q) => (q.hideIf === key) || (q.showIf && q.showIf[0] === key)) || ui.params.some((q) => q.seconds && q.k === key)) {
         setTimeout(() => { renderSteps(); }, 0);
       }
+      S.cmpWant = st.id;                             // show what this change does
       saveStepsSoon();
     });
   });
+  el.querySelector(".scmp").onclick = () => {      // (a pending save must not switch the comparison back)
+    if (S.cmp && S.cmp.id === st.id) { S.cmpWant = null; stopCompare(); } else { S.cmpWant = st.id; startCompare(st.id); }
+  };
   el.querySelectorAll("[data-here]").forEach((b) => (b.onclick = () => { st.params[b.dataset.here] = S.frame; renderSteps(); saveStepsSoon(); }));
-  el.querySelector(".son").onchange = (e) => { st.on = e.target.checked; el.classList.toggle("off", !st.on); saveStepsSoon(); };
+  el.querySelector(".son").onchange = (e) => { st.on = e.target.checked; el.classList.toggle("off", !st.on); S.cmpWant = st.id; saveStepsSoon(); };
   el.querySelector(".sup").onclick = () => { S.steps.splice(k - 1, 0, S.steps.splice(k, 1)[0]); renderSteps(); saveStepsSoon(); };
   el.querySelector(".sdown").onclick = () => { S.steps.splice(k + 1, 0, S.steps.splice(k, 1)[0]); renderSteps(); saveStepsSoon(); };
   el.querySelector(".sdel").onclick = () => { S.steps.splice(k, 1); renderSteps(); saveStepsSoon(); };
   el.querySelectorAll("[data-bp]").forEach((cb) => (cb.onchange = () => {
+    S.cmpWant = st.id;
     const on = [...el.querySelectorAll("[data-bp]")].filter((x) => x.checked).map((x) => x.dataset.bp);
     st.tracks = on.length === S.meta.bodyparts.length ? "all" : on;
     const sum = el.querySelector("summary b"); if (sum) sum.textContent = st.tracks === "all" ? "all points" : on.join(", ") || "nothing";
@@ -1155,9 +1302,14 @@ function renderStepResults() {
     if (r.off) { el.innerHTML = '<span class="muted">switched off – nothing done</span>'; return; }
     const verb = STEP_UI[st.type].verb;
     const per = (r.per_track || []).map((v, t) => [v, t]).filter(([v]) => v > 0).sort((a, b) => b[0] - a[0]).slice(0, 3);
+    const u = S.meta.coord_unit || "px";
+    const moved = r.moved ? `<br>Points moved on average <b>${fmtNum(r.mean_move)} ${u}</b>, at most ${fmtNum(r.max_move)} ${u}
+      <button class="linklike small" data-big="${k}">show where</button>` : "";
     el.innerHTML = `→ <b>${r.changed.toLocaleString()}</b> points ${verb} (${pct(r.changed / total, 2)})` +
-      (per.length ? ` · most: ${per.map(([v, t]) => `${esc(S.tracks[t])} ${v.toLocaleString()}`).join(", ")}` : "") +
+      (per.length ? ` · most: ${per.map(([v, t]) => `${esc(S.tracks[t])} ${v.toLocaleString()}`).join(", ")}` : "") + moved +
       `<br><span class="muted">${esc(r.text)}</span>` + (r.warning ? `<br><span class="warn">⚠ ${esc(r.warning)}</span>` : "");
+    const big = el.querySelector("[data-big]");
+    if (big) big.onclick = async () => { if (!S.cmp || S.cmp.id !== st.id) await startCompare(st.id, true); gotoBiggest(r); };
   });
   renderSummary();
 }
@@ -1173,7 +1325,8 @@ function renderSummary() {
       <tr><td><i class="lg clean"></i>moved by smoothing</td><td>${s.smoothed.total.toLocaleString()} (${pct(s.smoothed.frac)})</td></tr>
       <tr><td><i class="lg man"></i>corrected by hand</td><td>${s.manual.total.toLocaleString()}</td></tr>
       <tr><td><b>without position now</b></td><td><b>${nanNow.toLocaleString()} (${pct(nanNow / tot)})</b></td></tr></table>
-    <p class="small muted" style="margin:6px 0 0">Compare with <b>Original</b> / <b>Both</b> above the video, and in the plots (grey = original).</p>`;
+    <p class="small muted" style="margin:6px 0 0">See the whole effect with <b>Original</b> / <b>Both</b> above the video (grey = original, colour = cleaned),
+      or what a single step does with its <b>👁 Compare</b> button.</p>`;
 }
 function renderManual() {
   const n = (S.manual || []).length;
@@ -1192,7 +1345,10 @@ async function saveSteps() {
     if (sid !== S.sid) return;
     applyReports(d); setSaved(d.saved);
     await fetchClean(); await fetchVars();
-    renderStepResults(); drawAll();
+    const want = S.cmpWant || (S.cmp && S.cmp.id); S.cmpWant = null;
+    if (want && S.steps.some((x) => x.id === want)) await startCompare(want);
+    else if (S.cmp) stopCompare();
+    renderStepResults(); updateViewLabels(); drawAll();
     if ($("#checkWhich .on").dataset.w === "clean") runCheckSoon();
   } catch (e) { toast(e.message, true); }
 }
@@ -1210,7 +1366,7 @@ $("#btnAddStep").onclick = (e) => {
     // a sensible place: filters before interpolation, smoothing last
     const rank = (x) => ["swap", "likelihood", "bounds", "jumps", "speed", "skeleton", "interpolate", "kalman", "smooth"].indexOf(x);
     let at = S.steps.findIndex((s) => rank(s.type) > rank(t)); if (at < 0) at = S.steps.length;
-    S.steps.splice(at, 0, st); m.classList.add("hidden"); renderSteps(); saveSteps();
+    S.steps.splice(at, 0, st); m.classList.add("hidden"); S.cmpWant = st.id; renderSteps(); saveSteps();
   }));
 };
 document.addEventListener("click", (e) => { if (!e.target.closest(".addrow")) $$(".menu").forEach((m) => m.classList.add("hidden")); });
@@ -1396,7 +1552,7 @@ async function pickVideo() {
     const r = await api(`/api/video/${S.sid}`, { path: d.path });
     S.meta = r.meta; applyReports(r); S.frameCache.clear(); S.lastImg = null;
     const raw = await apiBin(`/api/raw/${S.sid}`); S.raw = new Float32Array(raw.buf);
-    await fetchClean();
+    await fetchClean(); if (S.cmp) await startCompare(S.cmp.id, true);
     $("#noVideo").classList.add("hidden"); $("#videoName").textContent = S.meta.video.name;
     renderPoints(); renderCalib(); fitView(); setFrame(S.frame, true); drawAll();
   } catch (e) { toast(e.message, true); }
@@ -1486,6 +1642,7 @@ $$("#planeSel button").forEach((b) => (b.onclick = async () => {
     const d = await api(`/api/config/${S.sid}`, { display: S.display });
     if (d.meta) { S.meta = d.meta; }
     S.raw = new Float32Array((await apiBin(`/api/raw/${S.sid}`)).buf);
+    if (S.cmp) await startCompare(S.cmp.id, true);
     await fetchClean(); await fetchVars();
     renderPlane(); fitView(); drawAll();
   } catch (e) { toast(e.message, true); }
@@ -1611,10 +1768,10 @@ function tabTo(name) {
 $$("#tabs button").forEach((b) => (b.onclick = () => tabTo(b.dataset.tab)));
 function resizeAll() {
   const a = resizeCanvas(VC); resizeCanvas(TL); resizeCanvas(PC); resizeCanvas(PK);
-  if (a || !VIEW.fit) fitView();
+  if (a || !VIEW.fit) keepView();
 }
 function drawAll() { if (!S.meta || !S.clean) return; drawViewer(); drawTimeline(); drawPlots(); }
-window.addEventListener("resize", () => { if (S.meta) { resizeAll(); fitView(); drawAll(); } });
+window.addEventListener("resize", () => { if (S.meta) { resizeAll(); drawAll(); } });
 if (window.ResizeObserver) new ResizeObserver(() => { if (S.meta && !$("#work").classList.contains("hidden")) { resizeAll(); drawAll(); } }).observe($("#viewer"));
 document.addEventListener("keydown", (e) => {
   if (e.target.matches("input, textarea, select") && e.key !== "Escape") return;

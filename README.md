@@ -16,15 +16,17 @@ Your original files are **never modified**.
   and matches each file with its video by name (`mouse1.mp4` ↔ `mouse1DLC_resnet50_….csv`). Single- and multi-animal.
 - **Points drawn on the raw video** (not the trackers' labeled videos): change size, colours, names, skeleton, trails,
   brightness / contrast at any time. Play, step frame by frame, zoom. Works without a video too.
-- **① Check**: quality per body part (mean likelihood, unsure, missing, jumps, longest gap), a list of problems
-  (unsure stretches, jumps, odd skeleton lengths) marked on the timeline – jump from one problem to the next.
+- **① Check**: TrackKit says **in plain words what is wrong** with the tracking (unsure or never-found points, gaps,
+  jumps, shaky positions, odd body proportions, points outside the picture, identity swaps between animals), why it
+  matters and what to do – **one click** shows an example frame or adds the fix to the recipe. Plus quality per body part
+  and a list of every problem, marked on the timeline.
 - **Plots** of x, y, likelihood, speed and your variables, original (grey) and cleaned side by side, with removed,
   interpolated and corrected points marked. Fast with hundreds of thousands of frames.
 - **② Clean** with a recipe of steps you can see and change: likelihood filter, outside the frame, jump filter
   (running median), speed limit, skeleton check, interpolation (linear / pchip / cubic / nearest), smoothing
   (Savitzky–Golay / median / Gaussian / mean), a **Kalman filter + smoother**, identity swaps for several animals –
-  each step says **how many points it
-  changed and where**. Or let TrackKit **suggest a recipe** from the check.
+  each step says **how many points it removed, filled or moved and where**. **👁 Compare** shows the data just before
+  and after one step, live while you change its settings. Or let TrackKit **suggest a recipe** from the check.
 - **Correct by hand**: drag a point, delete it, restore it, place a missing one.
 - **③ Variables**: speed, acceleration, distances, direction, joint angles, turning speed, body centre (new points),
   distance travelled, zones (drawn on the video) with **time inside, entries, latencies and visit lengths**, a **heatmap**,
@@ -99,7 +101,8 @@ You need **Python 3.10 or newer**. Everything else is installed automatically th
 2. **① Check** – how good is the tracking? Set the likelihood threshold; look at the table and at the problems
    (red on the timeline; click one, or press `[` `]`). Points are drawn on the video: hollow = unsure.
 3. **② Clean** – press **✨ Suggest a cleaning recipe** (in ① Check) or add steps yourself. Every change updates the video,
-   the plots and the counts at once. Compare **Cleaned / Original / Both** above the video.
+   the plots and the counts at once. Compare **Cleaned / Original / Both** above the video, or what one step does with its
+   **👁 Compare** button (grey = before the step, colour = after it). The label on the video always says what you see.
    Turn on **✎ Correct** (or press `E`) to fix single frames by hand.
 4. **③ Variables** – set the frame rate and the scale (📏 measure on the video), then add what you need.
 5. **④ Save** – save this file, or apply the same recipe to the other files of the folder and save them all.
@@ -173,6 +176,9 @@ filter by likelihood (SimBA, DLC tools…) treat them correctly. Choose *keep th
 - **"Failed building wheel for h5py" / "could not find module hdf5.dll"** – your Python is too new for h5py. Start
   version 0.2.1 or later with `start.bat` / `start.command` again: it picks (or installs) Python 3.13 and sets TrackKit up
   again. If h5py still can't be installed, TrackKit starts anyway and says which files can't be opened.
+- **The icon / the app's Start button does nothing** – start once with `start.command` / `start.bat` (it installs
+  what is missing); from 0.3.0 on the icons do this themselves and open a window when something must be installed.
+  On Mac a message shows the last lines of the log; everything is also in `~/.trackkit/trackkit.log`.
 - **The first start fails** – usually no internet or a proxy: start again. Delete the `.venv` folder (Mac) or
   `%USERPROFILE%\.trackkit\venv` (Windows) to install from scratch.
 - **No tracking files found** – see *4. Supported files*; `.slp` files must be exported from SLEAP first.

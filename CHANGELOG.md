@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 – clearer, stable view, reliable start
+- **① Check says what is wrong and what to do**: a verdict and plain-language findings (unsure points, points that are
+  almost never found, missing positions, long gaps, jumps, shaky positions, odd body proportions, points outside the
+  picture, identity swaps between animals, …). Each says why it matters, **▶ Show me** goes to an example frame and
+  **＋** adds the fix to the recipe in one click (✓ when your recipe already has it).
+- **② Clean – compare one step**: 👁 Compare on every step (on automatically when you add a step or change its
+  settings) shows the data just before and just after that step, in the video and the plots, live while you change the
+  settings. A bar says how many points the step removed, filled or moved (on average / at most), with
+  ⇢ biggest change. Each step now also reports how far it moved points.
+- **Always clear what you see**: a label on the video says Original / Cleaned / Both (or Before / After of a step),
+  the plot legend follows it.
+- **Stable viewer**: the zoom and position stay when you move through frames (the bar under the video no longer
+  changes height, and a size change keeps your zoom instead of resetting it).
+- **Start from the icon / the app's Start button works reliably**: on Windows every launcher now goes through
+  `start.bat` (it checks Python and the libraries each time, runs in the background when all is ready and opens a
+  window when something must be installed); on Mac the icon checks the Python too, and tells you – with the last lines
+  of the log – if TrackKit could not start instead of doing nothing. When started without a window TrackKit writes
+  to `~/.trackkit/trackkit.log` and opens the setup window itself if libraries are missing. Existing icons are
+  updated automatically at the first start of this version.
+
 ## 0.2.1 – setup that checks itself
 - `start.bat` (Windows) chooses a Python that all libraries support (3.13, 3.12, 3.14, 3.11, 3.10). If there is none –
   e.g. only Python 3.15, for which h5py can't be installed yet – it installs Python 3.13 next to it (Python install

@@ -8,8 +8,23 @@ title TrackKit
 cd /d "%~dp0"
 set "APP=%~dp0"
 
+rem --- "--quiet": started from the TrackKit icon, the installed app's Start button or at login. If everything is
+rem     ready, TrackKit starts in the background (no window stays open); if something must be set up first,
+rem     this file opens again in a normal window so you can see what happens.
+set "QUIET="
+set "ARGS=%*"
+if /i "%~1"=="--quiet" (
+  set "QUIET=1"
+  set "ARGS=%2 %3 %4"
+)
+
 rem --- Started from inside the downloaded .zip? (Windows then runs it from a temporary folder)
-echo "%APP%" | find /i "\AppData\Local\Temp" >nul && goto :inzip
+echo "%APP%" | find /i "\AppData\Local\Temp" >nul && goto rem --- Something must be set up first: show it in a normal window
+:visible
+start "TrackKit" "%ComSpec%" /c ""%~f0" %ARGS%"
+exit /b 0
+
+:inzip
 
 set "OKVER=import sys; sys.exit(0 if (3,10) <= sys.version_info[:2] <= (3,14) else 1)"
 
@@ -20,6 +35,7 @@ for %%v in (3.13 3.12 3.14 3.11 3.10) do (
 )
 if not defined PY py -3 -c "%OKVER%" >nul 2>nul && set "PY=py -3"
 if not defined PY python -c "%OKVER%" >nul 2>nul && set "PY=python"
+if not defined PY if defined QUIET goto :visible
 if not defined PY call :getpython
 if not defined PY goto :nopython
 %PY% -c "import sys; print(sys.executable)" > "%TEMP%\trackkit-python.txt" 2>nul
@@ -38,6 +54,7 @@ if exist "%SYSMARK%" goto :system
 
 rem an environment made with a Python that is too new (e.g. 3.15) is made again
 "%VPY%" -c "%OKVER%" >nul 2>nul && goto :deps
+if defined QUIET goto :visible
 
 echo.
 echo  Setting up TrackKit - 1 to 3 minutes, only this once.
@@ -57,6 +74,7 @@ if not exist "%USERPROFILE%\.trackkit" mkdir "%USERPROFILE%\.trackkit"
 
 :deps
 fc /b requirements.txt "%VENV%\requirements.installed" >nul 2>nul && goto :run
+if defined QUIET goto :visible
 echo.
 echo  [2/2] Downloading the libraries TrackKit needs. Progress below:
 echo.
@@ -68,9 +86,13 @@ echo.
 echo  Setup finished.
 
 :run
+if defined QUIET if exist "%VENV%\Scripts\pythonw.exe" (
+  start "" "%VENV%\Scripts\pythonw.exe" app.py %ARGS%
+  exit /b 0
+)
 echo.
 echo  Starting TrackKit... You can minimise this window. Closing it stops TrackKit.
-"%VPY%" app.py %*
+"%VPY%" app.py %ARGS%
 pause
 exit /b 0
 
@@ -80,6 +102,7 @@ echo.
 echo  Could not create a separate environment - using your Python directly instead.
 :system
 "%PYEXE%" -c "import flask, PIL, numpy, scipy, cv2, requests" >nul 2>nul && goto :runsys
+if defined QUIET goto :visible
 echo.
 echo  Downloading the libraries TrackKit needs. Progress below:
 echo.
@@ -87,9 +110,14 @@ echo.
 call :corelibs "%PYEXE%" --user || goto :pipfail
 :runsys
 echo used> "%SYSMARK%"
+set "PYW=%PYEXE:python.exe=pythonw.exe%"
+if defined QUIET if exist "%PYW%" (
+  start "" "%PYW%" app.py %ARGS%
+  exit /b 0
+)
 echo.
 echo  Starting TrackKit... You can minimise this window. Closing it stops TrackKit.
-"%PYEXE%" app.py %*
+"%PYEXE%" app.py %ARGS%
 pause
 exit /b 0
 
@@ -122,6 +150,11 @@ py -3.13 -c "%OKVER%" >nul 2>nul && set "PY=py -3.13" && exit /b 0
 winget --version >nul 2>nul && winget install -e --id Python.Python.3.13 --scope user --silent --accept-package-agreements --accept-source-agreements
 set "P313=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
 if exist "%P313%" "%P313%" -c "%OKVER%" >nul 2>nul && set PY="%P313%"
+exit /b 0
+
+rem --- Something must be set up first: show it in a normal window
+:visible
+start "TrackKit" "%ComSpec%" /c ""%~f0" %ARGS%"
 exit /b 0
 
 :inzip

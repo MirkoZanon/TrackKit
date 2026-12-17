@@ -22,15 +22,59 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-from flask import Flask, Response, jsonify, request, send_from_directory
 
-import exports
-import launcher
-import processing as pr
-import trackio
-import updater
-import video
+# ---------------------------------------------------------------------------- started without a window
+# From the TrackKit icon / the installed app's Start button / at login there is no Terminal: everything TrackKit prints
+# goes to ~/.trackkit/trackkit.log, and if its libraries are missing or broken it opens start.command / start.bat in a
+# window (they install / repair them) instead of failing silently.
+def _no_console() -> bool:
+    try:
+        return sys.stdout is None or not sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return True
+
+
+if sys.stdout is None or sys.stderr is None:  # pythonw.exe on Windows
+    try:
+        (Path.home() / ".trackkit").mkdir(parents=True, exist_ok=True)
+        _log = open(Path.home() / ".trackkit" / "trackkit.log", "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+        sys.stdout = sys.stdout or _log
+        sys.stderr = sys.stderr or _log
+    except OSError:
+        pass
+
+
+def _setup_window(problem: str):
+    here = Path(__file__).resolve().parent
+    print(f"TrackKit could not start: {problem}", file=sys.stderr)
+    try:
+        if os.name == "nt":
+            import ctypes  # noqa: PLC0415
+            ctypes.windll.user32.MessageBoxW(
+                None, "TrackKit needs to install or repair its libraries first.\n\n"
+                f"({problem})\n\nA window opens and does it now (1-3 minutes).", "TrackKit", 0x40)
+            subprocess.Popen(["cmd.exe", "/c", "start", "TrackKit", str(here / "start.bat")], cwd=str(here))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-a", "Terminal", str(here / "start.command")])
+    except Exception:  # noqa: BLE001
+        pass
+    sys.exit(1)
+
+
+try:
+    import numpy as np
+    from flask import Flask, Response, jsonify, request, send_from_directory
+
+    import exports
+    import launcher
+    import processing as pr
+    import trackio
+    import updater
+    import video
+except ImportError as _exc:
+    if _no_console() and __name__ == "__main__":
+        _setup_window(str(_exc))
+    raise
 from launcher import open_ui
 
 APP_DIR = Path(__file__).resolve().parent
@@ -254,8 +298,9 @@ a.btn{display:inline-block;background:#128a86;color:#fff;text-decoration:none;fo
 .small{font-size:12.5px}</style></head><body><div class="box"><img src="/static/icons/icon-180.png" width="64" alt="">
 <h1>TrackKit isn't running</h1><p>TrackKit just needs to be started on this computer.</p>
 <a class="btn" href="trackkit://start">▶ Start TrackKit</a>
-<p class="small">If the button does nothing: double-click <b>start.command</b> (Mac) or <b>start.bat</b> (Windows) in the
-TrackKit folder. This window opens TrackKit as soon as it is running.</p></div>
+<p class="small">If nothing happens within a few seconds: double-click <b>__STARTER__</b> in the TrackKit folder<br>
+<code style="user-select:all;background:#e6eaea;padding:2px 6px;border-radius:5px">__APPDIR__</code><br>
+It also installs anything TrackKit is missing. This window opens TrackKit as soon as it is running.</p></div>
 <script>setInterval(()=>fetch('/api/ping',{cache:'no-store'}).then(r=>{if(r.ok)location.reload()}).catch(()=>{}),2000)</script>
 </body></html>`;
 self.addEventListener('fetch', e => {
@@ -267,7 +312,10 @@ self.addEventListener('fetch', e => {
 
 @app.get("/sw.js")
 def service_worker():
-    return Response(SW_JS, mimetype="text/javascript", headers={"Cache-Control": "no-cache"})
+    import html  # noqa: PLC0415
+    js = SW_JS.replace("__APPDIR__", html.escape(str(APP_DIR)).replace("\\", "\\\\").replace("`", "'").replace("${", "$ {"))
+    js = js.replace("__STARTER__", "start.bat" if os.name == "nt" else "start.command")
+    return Response(js, mimetype="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/manifest.webmanifest")
@@ -596,6 +644,31 @@ def clean_bin(sid):
         return _bin(np.stack([a, b], axis=2).astype(np.float32), c["s"].astype(np.uint8))
 
 
+@app.get("/api/compare/<sid>")
+def compare_step(sid):
+    """What one step of the recipe does: the data just before it (x, y, likelihood: float32 frames × tracks × 3),
+    just after it (x, y: frames × tracks × 2) and per point what this step did (uint8 status bits it added, plus
+    MISSING where there is no position after it). Numbers in the X-Compare header."""
+    s = session(sid)
+    sid_step = request.args.get("step", "")
+    with s.lock:
+        steps = s.state.get("steps") or []
+        if not any(st.get("id") == sid_step for st in steps):
+            return jsonify(error="This step is not in the recipe (any more)."), 404
+        r = pr.run_pipeline({"x": s.ds.x, "y": s.ds.y, "p": s.ds.p, "z": s.ds.z}, steps, [], s.ctx(), stop_after=sid_step)
+    b = r["before"]
+    ba, bb = s.proj(b["x"], b["y"], b.get("z"))
+    aa, ab = s.proj(r["x"], r["y"], r.get("z"))
+    new = (r["s"] & ~b["s"]) & ~np.uint8(pr.MISSING)
+    gone = ~(np.isfinite(r["x"]) & np.isfinite(r["y"]))
+    st = (new | np.where(gone, pr.MISSING, 0)).astype(np.uint8)
+    rep = r["reports"][-1] if r["reports"] else {}
+    hdr = {k: rep.get(k) for k in ("moved", "removed", "filled", "mean_move", "max_move", "max_frame", "max_track", "text", "off")}
+    resp = _bin(np.stack([ba, bb, b["p"]], axis=2).astype(np.float32), np.stack([aa, ab], axis=2).astype(np.float32), st)
+    resp.headers["X-Compare"] = json.dumps(hdr)
+    return resp
+
+
 @app.post("/api/steps/<sid>")
 def set_steps(sid):
     s = session(sid)
@@ -659,6 +732,11 @@ def check(sid):
         else:
             X, Y, P, Z = s.ds.x, s.ds.y, s.ds.p, s.ds.z
         q = pr.check(X, Y, P, s.tracks, thr=thr, jump=float(jump) if jump else None, edges=s.edges(), fps=s.fps, Z=Z)
+        # plain-language diagnosis of the ORIGINAL data, with what to do about each problem
+        q0 = q if which != "clean" else pr.check(s.ds.x, s.ds.y, s.ds.p, s.tracks, thr=thr, edges=s.edges(), fps=s.fps, Z=s.ds.z)
+        q["diagnosis"] = pr.diagnose(q0, s.ds.x, s.ds.y, s.ds.p, s.tracks, s.ds.individuals, s.ds.bodyparts,
+                                     s.ds.has_likelihood, thr, s.fps, size=s.size, edges=s.edges(), Z=s.ds.z,
+                                     steps=s.state.get("steps"))
     pf = np.minimum(q.pop("perframe"), 255).astype(np.uint8)
     return jsonify(**q, perframe=base64.b64encode(pf.tobytes()).decode())
 

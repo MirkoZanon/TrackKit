@@ -106,6 +106,10 @@
         <button id="btnMeasure" class="hidden" title="Click two points of known distance">📏</button>
         <span class="zoomctl"><button data-z="-" title="Zoom out (wheel)">−</button><span id="zoomPct">fit</span><button data-z="+" title="Zoom in (wheel) – drag to move">+</button><button data-z="fit" title="Fit (double-click)">⤢</button></span>
       </div>
+      <div class="vlabel small" id="vlabel"></div>
+      <div class="cmpbar hidden" id="cmpBar"><span id="cmpText"></span>
+        <button class="small" id="cmpMax" title="Go to the frame where this step moved a point the most">⇢ biggest change</button>
+        <button class="small" id="cmpStop" title="Back to the normal view (original / cleaned)">✕ Stop comparing</button></div>
       <div class="vinfo small" id="vinfo"></div>
       <div class="vhint hidden" id="vhint"></div>
       <div class="novideo hidden" id="noVideo">No video found for this file – the points are shown on their own.
@@ -146,7 +150,7 @@
       </div>
       <div class="plotarea" id="plotArea"><canvas id="pcanvas"></canvas><canvas id="pcursor"></canvas></div>
       <div class="plotleg small muted">
-        <span><i class="lg raw"></i>original</span><span><i class="lg clean"></i>cleaned</span>
+        <span id="plotLegend"><i class="lg raw"></i>original</span><span id="plotLegend2"><i class="lg clean"></i>cleaned</span>
         <span><i class="lg rem"></i>removed</span><span><i class="lg int"></i>interpolated</span><span><i class="lg man"></i>corrected</span>
         <span class="spacer"></span><span>wheel = zoom · drag = move · click = go to frame</span>
       </div>
@@ -163,7 +167,9 @@
 
     <!-- ---------------------------------------------------------------- check -->
     <div class="tab" data-tab="check">
-      <p class="lead">How good is the tracking? Problems are listed below and marked red on the timeline.</p>
+      <p class="lead">How good is the tracking? TrackKit says what it found and what to do; every single problem is listed further down and marked red on the timeline.</p>
+      <div id="diag" class="diag"></div>
+      <h3 class="sub">Details per point</h3>
       <div class="ctrls">
         <label class="lbl">Likelihood threshold <span class="info" data-help="thr">i</span></label>
         <span class="inline"><input type="range" id="thr" min="0" max="1" step="0.01"><input type="number" id="thrN" min="0" max="1" step="0.01"></span>
