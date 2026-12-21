@@ -68,6 +68,7 @@ try:
     import exports
     import launcher
     import processing as pr
+    import reference
     import trackio
     import updater
     import video
@@ -191,7 +192,7 @@ def pick_file_dialog(prompt="Choose a file", kind="data") -> str:
     if kind == "video":
         ft = [("Videos", " ".join("*" + e for e in sorted(trackio.VIDEO_EXTS))), ("All files", "*")]
     else:
-        ft = [("Tracking data", "*.csv *.h5 *.hdf5 *.tsv *.nwb *.mat *.json *.npy *.npz"), ("All files", "*")]
+        ft = [("Tracking data", "*.csv *.xlsx *.h5 *.hdf5 *.tsv *.txt *.nwb *.mat *.json *.npy *.npz"), ("All files", "*")]
     code = ("import tkinter as tk; from tkinter import filedialog; r = tk.Tk(); r.withdraw(); "
             "r.attributes('-topmost', True); "
             f"print(filedialog.askopenfilename(title={prompt!r}, filetypes={ft!r})); r.destroy()")
@@ -391,7 +392,42 @@ class Session:
             self.state["skeleton"] = self.ds.skeleton
         self.clean = None
         self.vars = None
+        self.ref = None                         # your own file to compare with (see load_reference)
         self.recompute()
+        r = self.state.get("reference") or {}
+        if r.get("path") and Path(r["path"]).exists():
+            try:
+                self.load_reference(r["path"], save=False)
+            except Exception as exc:  # noqa: BLE001 - shown when you open the comparison
+                self.ref = {"error": str(exc), "path": r["path"]}
+
+    def load_reference(self, path, save=True) -> dict:
+        """Read your own file (any format TrackKit reads, also Excel .xlsx) and line it up with the original."""
+        p = Path(path).expanduser()
+        if not p.exists():
+            raise FileNotFoundError(f"{p} does not exist.")
+        size = (self.vinfo["width"], self.vinfo["height"]) if self.vinfo.get("width") else None
+        rds = trackio.read(p, None, video_size=size)
+        res = reference.compare(self.ds, rds)
+        if not res["matched"]:
+            raise trackio.ReadError(res["findings"][0]["text"])
+        fmt_name = "Excel table" if p.suffix.lower() in (".xlsx", ".xlsm") else trackio.FORMAT_NAMES.get(rds.fmt, rds.fmt)
+        res.update(path=str(p), name=p.name, format=fmt_name, frames=rds.n,
+                   points=len(rds.tracks))
+        self.ref = res
+        if save:
+            self.state["reference"] = {"path": str(p)}
+            self.save_state()
+        return res
+
+    def reference_summary(self) -> dict | None:
+        r = self.ref
+        if not r:
+            return None
+        if "error" in r:
+            return {"error": r["error"], "path": r["path"], "name": Path(r["path"]).name}
+        return {k: r[k] for k in ("path", "name", "format", "frames", "points", "findings", "level", "matched",
+                                  "frames_matched", "info")}
 
     # ---- where the work is saved: <data folder>/trackkit/<name>.trackkit.json
     @property
@@ -517,7 +553,8 @@ class Session:
                 "video": self.vinfo or None, "fps": self.fps, "state": self.state,
                 "default_skeleton": ds.skeleton, "out_dir": str(self.out_dir),
                 "extent": _extent(*self.proj(ds.x, ds.y, ds.z)), "dims": ds.dims, "plane": self.plane,
-                "coord_unit": ds.meta.get("coord_unit") or "px", "dlc_config": str(exports.find_dlc_config(ds.path) or "") or None}
+                "coord_unit": ds.meta.get("coord_unit") or "px", "dlc_config": str(exports.find_dlc_config(ds.path) or "") or None,
+                "reference": self.reference_summary()}
 
     def reports(self) -> dict:
         return {"reports": self.clean["reports"], "manual_count": self.clean["manual"],
@@ -667,6 +704,40 @@ def compare_step(sid):
     resp = _bin(np.stack([ba, bb, b["p"]], axis=2).astype(np.float32), np.stack([aa, ab], axis=2).astype(np.float32), st)
     resp.headers["X-Compare"] = json.dumps(hdr)
     return resp
+
+
+@app.post("/api/reference/<sid>")
+def set_reference(sid):
+    """Load your own file to compare with the original ({"path": ...}), or forget it ({"path": null})."""
+    s = session(sid)
+    path = (request.get_json(force=True) or {}).get("path")
+    with s.lock:
+        if not path:
+            s.ref = None
+            s.state.pop("reference", None)
+            s.save_state()
+            return jsonify(reference=None)
+        s.load_reference(path)
+        return jsonify(reference=s.reference_summary())
+
+
+@app.get("/api/reference/<sid>")
+def get_reference(sid):
+    """Original (x, y, likelihood: float32 frames × tracks × 3), your file (x, y: frames × tracks × 2) and per point what
+    differs (uint8 status bits: removed / filled / moved, MISSING where your file has no position). Like /api/compare."""
+    s = session(sid)
+    with s.lock:
+        r = s.ref
+        if not r or "error" in r:
+            return jsonify(error=(r or {}).get("error") or "No file to compare with is loaded."), 404
+        ds = s.ds
+        oa, ob = s.proj(ds.x, ds.y, ds.z)
+        z = r["z"] if r.get("z") is not None else ds.z
+        ra, rb = s.proj(r["x"], r["y"], z)
+        resp = _bin(np.stack([oa, ob, ds.p], axis=2).astype(np.float32), np.stack([ra, rb], axis=2).astype(np.float32),
+                    r["st"].astype(np.uint8))
+        resp.headers["X-Compare"] = json.dumps(r["info"])
+        return resp
 
 
 @app.post("/api/steps/<sid>")

@@ -205,6 +205,15 @@
         <p class="inline"><button id="manUndo" class="small">↶ Undo last</button><button id="manClear" class="small ghost">Clear all</button></p>
       </div>
       <div class="card" id="cleanSummary"></div>
+      <div class="card refcard" id="refCard">
+        <div class="ch"><b>📄 Compare with your own file</b><span class="info" data-help="reference">i</span></div>
+        <p class="small muted" id="refIntro">Coordinates you cleaned or smoothed in another program (.csv, Excel .xlsx or any tracking
+          format TrackKit reads): shown against the original in the video and the plots. TrackKit checks that points, frames and units match.</p>
+        <div id="refBody"></div>
+        <p class="inline"><button id="refLoad" class="small">📂 Load a file…</button>
+          <button id="refShow" class="small primary hidden">👁 Show original vs your file</button>
+          <button id="refRemove" class="small ghost hidden">✕ Remove</button></p>
+      </div>
     </div>
 
     <!-- ---------------------------------------------------------------- variables -->

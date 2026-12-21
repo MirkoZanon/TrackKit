@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 – compare with your own file
+- **② Clean → Compare with your own file**: load coordinates you cleaned or smoothed elsewhere (.csv, Excel .xlsx, or any
+  tracking format TrackKit reads) and see them against the original – grey = original, colour = your file – in the
+  video and the plots, with how many positions differ, are filled or are empty, and ⇢ biggest difference.
+- TrackKit checks the match first and says it in plain words: which points match (by name, also `m1_nose_x` ↔ `m1/nose`),
+  how the frames line up (frame column or row by row) and whether the number of frames differs, and whether your
+  coordinates are in the same units and place (e.g. cm instead of pixels, shifted frames).
+- The file is remembered for the recording. Excel .xlsx files are read without any extra library.
+
 ## 0.3.0 – clearer, stable view, reliable start
 - **① Check says what is wrong and what to do**: a verdict and plain-language findings (unsure points, points that are
   almost never found, missing positions, long gaps, jumps, shaky positions, odd body proportions, points outside the

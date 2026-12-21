@@ -27,6 +27,8 @@ Your original files are **never modified**.
   (Savitzky–Golay / median / Gaussian / mean), a **Kalman filter + smoother**, identity swaps for several animals –
   each step says **how many points it removed, filled or moved and where**. **👁 Compare** shows the data just before
   and after one step, live while you change its settings. Or let TrackKit **suggest a recipe** from the check.
+- **Compare with your own file**: load coordinates you cleaned elsewhere (.csv, Excel .xlsx, any tracking format) and see
+  them against the original in the video and the plots – TrackKit first checks that points, frames and units match.
 - **Correct by hand**: drag a point, delete it, restore it, place a missing one.
 - **③ Variables**: speed, acceleration, distances, direction, joint angles, turning speed, body centre (new points),
   distance travelled, zones (drawn on the video) with **time inside, entries, latencies and visit lengths**, a **heatmap**,

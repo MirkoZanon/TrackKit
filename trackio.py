@@ -1111,6 +1111,96 @@ def sniff(path: Path) -> str | None:
     return None
 
 
+# ============================================================================ Excel (.xlsx)
+def _xlsx_col(ref: str) -> int:
+    n = 0
+    for ch in ref:
+        if not ch.isalpha():
+            break
+        n = n * 26 + (ord(ch.upper()) - 64)
+    return n - 1
+
+
+def xlsx_rows(path: Path, max_rows: int = 5_000_000) -> list[list[str]]:
+    """The first worksheet of an Excel .xlsx file as rows of text – read directly from the file (an .xlsx is a zip of
+    XML), so no extra library is needed. Formulas give their last saved value."""
+    import zipfile
+    import xml.etree.ElementTree as ET
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile as exc:
+        raise ReadError(f"{path.name} is not a valid .xlsx file.") from exc
+    with z:
+        names = set(z.namelist())
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall("m:si", ns):
+                shared.append("".join(t.text or "" for t in si.iter("{%s}t" % ns["m"])))
+        sheet = "xl/worksheets/sheet1.xml"
+        try:                                           # the first sheet in the workbook's order
+            wb = ET.fromstring(z.read("xl/workbook.xml"))
+            first = wb.find("m:sheets/m:sheet", ns)
+            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            rid = first.get(rel_ns) if first is not None else None
+            for r in rels:
+                if r.get("Id") == rid:
+                    t = r.get("Target").lstrip("/")
+                    sheet = t if t.startswith("xl/") else "xl/" + t
+        except (KeyError, ET.ParseError, AttributeError):
+            pass
+        if sheet not in names:
+            raise ReadError(f"{path.name}: no worksheet found.")
+        rows: dict[int, dict[int, str]] = {}
+        for _, el in ET.iterparse(z.open(sheet)):
+            if el.tag != "{%s}row" % ns["m"]:
+                continue
+            r = int(el.get("r", len(rows) + 1)) - 1
+            cells = {}
+            for k, c in enumerate(el.findall("m:c", ns)):
+                col = _xlsx_col(c.get("r", "")) if c.get("r") else k
+                t = c.get("t")
+                if t == "inlineStr":
+                    v = "".join(x.text or "" for x in c.iter("{%s}t" % ns["m"]))
+                else:
+                    ve = c.find("m:v", ns)
+                    v = ve.text if ve is not None and ve.text is not None else ""
+                    if t == "s" and v:
+                        v = shared[int(v)]
+                    elif t == "b":
+                        v = "1" if v == "1" else "0"
+                    elif t == "e":
+                        v = ""
+                cells[col] = v
+            rows[r] = cells
+            el.clear()
+            if len(rows) > max_rows:
+                break
+    if not rows:
+        raise ReadError(f"{path.name}: the first worksheet is empty.")
+    width = max((max(c) + 1 for c in rows.values() if c), default=0)
+    out = []
+    for r in range(max(rows) + 1):
+        c = rows.get(r, {})
+        out.append([c.get(j, "") for j in range(width)])
+    while out and not any(v.strip() for v in out[-1]):
+        out.pop()
+    return out
+
+
+def _xlsx_as_csv(path: Path) -> Path:
+    """An Excel file written as a .csv in a temporary folder, so the normal readers can read it."""
+    import tempfile
+    rows = xlsx_rows(path)
+    d = Path(tempfile.mkdtemp(prefix="trackkit-xlsx-"))
+    out = d / (path.stem + ".csv")
+    with open(out, "w", encoding="utf-8", newline="") as f:
+        csv.writer(f).writerows(rows)
+    return out
+
+
 def has_h5py() -> bool:
     try:
         import h5py  # noqa: F401
@@ -1139,6 +1229,18 @@ def _read(path, fmt=None, video_size=None) -> Dataset:
             raise ReadError(f"{path.name}: not a TRex file set.")
         ds = read_trex(path.parent, m.group(1), m.group(2), m.group(3))
         return ds
+    if path.suffix.lower() in (".xlsx", ".xlsm"):
+        tmp = _xlsx_as_csv(path)
+        try:
+            ds = _read(tmp, None if fmt in (None, "excel") else fmt, video_size)
+        except ReadError as exc:
+            raise ReadError(str(exc).replace(tmp.name, path.name)) from exc
+        finally:
+            shutil.rmtree(tmp.parent, ignore_errors=True)
+        ds.path = path
+        return ds
+    if path.suffix.lower() == ".xls":
+        raise ReadError(f"{path.name} is an old Excel file (.xls). Save it as .xlsx or .csv in Excel and load that.")
     fmt = fmt or sniff(path)
     readers = {"sleap-h5": read_sleap_h5, "sleap-csv": read_sleap_csv, "generic": read_generic, "anipose": read_generic,
                "dannce": read_dannce, "facemap": read_facemap, "mmpose": read_mmpose, "idtracker": read_idtracker,

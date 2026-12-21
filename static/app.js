@@ -190,7 +190,7 @@ async function loadDataset(id) {
   try {
     const d = await api("/api/load", { id });
     const m = d.meta;
-    S.cmp = null; S.cmpWant = null; S.modeBeforeCmp = null;
+    S.cmp = null; S.cmpWant = null; S.modeBeforeCmp = null; S.reference = d.meta.reference || null;
     S.sid = id; S.meta = m; S.n = m.n; S.tracks = m.tracks; S.T = m.tracks.length; S.nb = m.bodyparts.length;
     const st = m.state || {};
     S.steps = st.steps || []; S.varDefs = st.variables || []; S.calib = st.calib || {};
@@ -667,19 +667,19 @@ $$("#viewMode button").forEach((b) => (b.onclick = () => setMode(b.dataset.v)));
 function updateViewLabels() {
   if (!S.meta) return;
   const c = S.cmp, nSteps = (S.steps || []).filter((x) => x.on !== false).length, nMan = (S.manual || []).length;
-  const names = c ? { clean: "After", raw: "Before", both: "Before + after" } : { clean: "Cleaned", raw: "Original", both: "Both" };
+  const names = c ? { clean: c.afterBtn, raw: c.beforeBtn, both: c.bothBtn } : { clean: "Cleaned", raw: "Original", both: "Both" };
   $$("#viewMode button").forEach((b) => (b.textContent = names[b.dataset.v]));
-  $("#viewMode").title = c ? `Comparing step ${c.k + 1}: before or after it` : "Original data (as in the file) or cleaned data (after your recipe)";
+  $("#viewMode").title = c ? `Comparing ${c.head}: ${c.beforeWord} or ${c.afterWord}` : "Original data (as in the file) or cleaned data (after your recipe)";
   const recipe = nSteps || nMan ? `after your recipe (${nSteps} step${nSteps === 1 ? "" : "s"}${nMan ? ` + ${nMan} hand correction${nMan === 1 ? "" : "s"}` : ""})` : "no cleaning yet – same as the original";
   let txt;
-  if (c) txt = S.mode === "clean" ? `<b>After step ${c.k + 1}</b> · ${esc(c.title)}` : S.mode === "raw" ? `<b>Before step ${c.k + 1}</b> · ${esc(c.title)}`
-    : `<b>Step ${c.k + 1} · ${esc(c.title)}</b>: <i class="lgd before"></i> before · <i class="lgd after"></i> after`;
+  if (c) txt = S.mode === "clean" ? `<b>${esc(c.afterLong)}</b>` : S.mode === "raw" ? `<b>${esc(c.beforeLong)}</b>`
+    : `<b>${esc(c.head[0].toUpperCase() + c.head.slice(1))}</b>: <i class="lgd before"></i> ${esc(c.beforeWord)} · <i class="lgd after"></i> ${esc(c.afterWord)}`;
   else txt = S.mode === "clean" ? `<b>Cleaned data</b> · ${recipe}` : S.mode === "raw" ? "<b>Original data</b> · exactly as in the file"
     : `<b>Original + cleaned</b>: <i class="lgd before"></i> original · <i class="lgd after"></i> cleaned`;
   $("#vlabel").innerHTML = txt;
   $("#vlabel").classList.toggle("cmp", !!c);
-  $("#plotLegend").innerHTML = c ? `<i class="lg raw"></i><b>before</b> step ${c.k + 1}` : '<i class="lg raw"></i>original';
-  $("#plotLegend2").innerHTML = c ? `<i class="lg clean"></i><b>after</b> step ${c.k + 1}` : '<i class="lg clean"></i>cleaned';
+  $("#plotLegend").innerHTML = `<i class="lg raw"></i>${c ? `<b>${esc(c.beforeWord)}</b>` : "original"}`;
+  $("#plotLegend2").innerHTML = `<i class="lg clean"></i>${c ? `<b>${esc(c.afterWord)}</b>` : "cleaned"}`;
   const bar = $("#cmpBar");
   bar.classList.toggle("hidden", !c);
   if (c) {
@@ -688,25 +688,39 @@ function updateViewLabels() {
     if (f.removed) bits.push(`${f.removed.toLocaleString()} removed`);
     if (f.filled) bits.push(`${f.filled.toLocaleString()} filled`);
     if (f.moved) bits.push(`${f.moved.toLocaleString()} moved, on average ${fmtNum(f.mean_move)} ${S.meta.coord_unit || "px"} (at most ${fmtNum(f.max_move)})`);
-    $("#cmpText").innerHTML = `<b>Comparing step ${c.k + 1} · ${esc(c.title)}</b> – ${f.off ? "switched off: it changes nothing" : bits.length ? bits.join(" · ") : "it changes nothing in this data"}`;
+    $("#cmpText").innerHTML = `<b>Comparing ${esc(c.head)}</b> – ${f.off ? "switched off: it changes nothing" : bits.length ? bits.join(" · ") : c.same}`;
     $("#cmpMax").classList.toggle("hidden", !f.moved);
+    $("#cmpText").title = $("#cmpText").textContent;
   }
   $$(".step").forEach((el) => el.classList.toggle("comparing", !!c && el.dataset.id === c.id));
   $$(".step .scmp").forEach((b) => b.classList.toggle("on", !!c && b.closest(".step").dataset.id === c.id));
+  $("#refShow").classList.toggle("on", !!c && c.id === REF_ID);
+  $("#refShow").textContent = c && c.id === REF_ID ? "👁 Showing – stop" : "👁 Show original vs your file";
 }
+// what is compared: one step of the recipe (before / after it), or the original with your own file (REF_ID)
+const REF_ID = "__yourfile__";
 async function startCompare(id, quiet = false) {
-  const k = S.steps.findIndex((x) => x.id === id);
-  if (k < 0 || !S.sid) { stopCompare(); return; }
+  if (!S.sid) return;
+  const isRef = id === REF_ID, k = isRef ? -1 : S.steps.findIndex((x) => x.id === id);
+  if (!isRef && k < 0) { stopCompare(); return; }
   if (S.editing) setEditing(false);
   try {
-    const b = await apiBin(`/api/compare/${S.sid}?` + qs({ step: id }));
-    const nT = S.n * S.T, wasCmp = !!S.cmp;
-    S.cmp = { id, k, title: STEP_UI[S.steps[k].type].title, info: JSON.parse(b.headers.get("X-Compare") || "{}"),
+    const b = await apiBin(isRef ? `/api/reference/${S.sid}` : `/api/compare/${S.sid}?` + qs({ step: id }));
+    const nT = S.n * S.T, wasCmp = !!S.cmp, sameKind = wasCmp && S.cmp.id === id;
+    const words = isRef
+      ? { head: `the original with your file (${(S.reference && S.reference.name) || "your file"})`, beforeWord: "original", afterWord: "your file",
+        beforeLong: "Original data · exactly as in the file", afterLong: `Your file · ${(S.reference && S.reference.name) || ""}`,
+        beforeBtn: "Original", afterBtn: "Your file", bothBtn: "Both", same: "your file has the same positions as the original" }
+      : { head: `step ${k + 1} · ${STEP_UI[S.steps[k].type].title}`, beforeWord: `before step ${k + 1}`, afterWord: `after step ${k + 1}`,
+        beforeLong: `Before step ${k + 1} · ${STEP_UI[S.steps[k].type].title}`, afterLong: `After step ${k + 1} · ${STEP_UI[S.steps[k].type].title}`,
+        beforeBtn: "Before", afterBtn: "After", bothBtn: "Before + after", same: "it changes nothing in this data" };
+    S.cmp = { id, k, ...words, info: JSON.parse(b.headers.get("X-Compare") || "{}"),
       before: new Float32Array(b.buf, 0, nT * 3), after: new Float32Array(b.buf, nT * 12, nT * 2), st: new Uint8Array(b.buf, nT * 20, nT) };
     S.speedCache = null;
-    if (!wasCmp) { S.modeBeforeCmp = S.mode; if (S.mode !== "both") { setMode("both"); return; } }
-    updateViewLabels(); drawAll();
-    if (!quiet && !wasCmp) toast(`Comparing step ${k + 1}: grey = before it, colour = after it. Change its settings and watch.`, false, 5000);
+    if (!wasCmp) S.modeBeforeCmp = S.mode;
+    if (!wasCmp && S.mode !== "both") setMode("both"); else { updateViewLabels(); drawAll(); }
+    if (!quiet && !sameKind) toast(isRef ? "Grey = the original, colour = your file – in the video and the plots."
+      : `Comparing step ${k + 1}: grey = before it, colour = after it. Change its settings and watch.`, false, 5000);
   } catch (e) { toast(e.message, true); }
 }
 function stopCompare() {
@@ -1227,8 +1241,47 @@ function renderSteps() {
       or add steps yourself.</div>`;
   } else el.innerHTML = S.steps.map((st, k) => stepHtml(st, k)).join("");
   S.steps.forEach((st, k) => bindStep(st, k));
-  renderStepResults(); renderManual(); updateViewLabels();
+  renderStepResults(); renderManual(); renderReference(); updateViewLabels();
 }
+// ---- your own file (e.g. cleaned / smoothed in another program) next to the original
+const FIND_ICON = { ok: "✓", warn: "⚠", bad: "⛔", info: "ℹ" };
+function renderReference() {
+  const r = S.reference, el = $("#refBody");
+  $("#refShow").classList.toggle("hidden", !r || !!r.error);
+  $("#refRemove").classList.toggle("hidden", !r);
+  $("#refLoad").textContent = r ? "📂 Load another file…" : "📂 Load a file…";
+  $("#refIntro").classList.toggle("hidden", !!r);
+  if (!r) { el.innerHTML = ""; return; }
+  if (r.error) { el.innerHTML = `<div class="reffind lv-bad">⛔ ${esc(r.name)} could not be read again: ${esc(r.error)}</div>`; return; }
+  const f = r.info || {}, u = S.meta.coord_unit || "px", bits = [];
+  if (f.removed) bits.push(`<b>${f.removed.toLocaleString()}</b> positions the original has are empty in your file`);
+  if (f.filled) bits.push(`<b>${f.filled.toLocaleString()}</b> positions missing in the original are filled in your file`);
+  if (f.moved) bits.push(`<b>${f.moved.toLocaleString()}</b> positions differ, on average ${fmtNum(f.mean_move)} ${u} (at most ${fmtNum(f.max_move)} ${u})`);
+  el.innerHTML = `<div class="refname"><b>${esc(r.name)}</b> <span class="small muted">${esc(r.format)} · ${r.frames.toLocaleString()} frames · ${r.points} points</span></div>` +
+    r.findings.map((x) => `<div class="reffind lv-${x.level}">${FIND_ICON[x.level]} ${esc(x.text)}</div>`).join("") +
+    (bits.length ? `<div class="small refdiff">Compared with the original: ${bits.join(" · ")}.</div>` : "");
+}
+$("#refLoad").onclick = async () => {
+  const d = await api("/api/pick-file", { prompt: "Choose your file to compare with the original (csv, xlsx, …)", kind: "data" }).catch((e) => toast(e.message, true));
+  if (!d || !d.path) return;
+  busy(true, "Reading your file…");
+  try {
+    const r = await api(`/api/reference/${S.sid}`, { path: d.path });
+    S.reference = r.reference; renderReference();
+    busy(false);
+    if (S.reference.level === "bad") toast("Your file was loaded, but something does not match – read the remarks in ② Clean before comparing.", true, 8000);
+    await startCompare(REF_ID);
+  } catch (e) { toast(e.message, true, 9000); }
+  finally { busy(false); }
+};
+$("#refShow").onclick = () => { if (S.cmp && S.cmp.id === REF_ID) { S.cmpWant = null; stopCompare(); } else startCompare(REF_ID); };
+$("#refRemove").onclick = async () => {
+  try {
+    await api(`/api/reference/${S.sid}`, { path: null });
+    if (S.cmp && S.cmp.id === REF_ID) stopCompare();
+    S.reference = null; renderReference();
+  } catch (e) { toast(e.message, true); }
+};
 function stepHtml(st, k) {
   const ui = STEP_UI[st.type], p = { ...(S.sys.step_defaults[st.type] || {}), ...(st.params || {}) };
   const rowsH = ui.params.map((q) => {
@@ -1346,7 +1399,8 @@ async function saveSteps() {
     applyReports(d); setSaved(d.saved);
     await fetchClean(); await fetchVars();
     const want = S.cmpWant || (S.cmp && S.cmp.id); S.cmpWant = null;
-    if (want && S.steps.some((x) => x.id === want)) await startCompare(want);
+    if (want === REF_ID) { /* your file does not depend on the recipe */ }
+    else if (want && S.steps.some((x) => x.id === want)) await startCompare(want);
     else if (S.cmp) stopCompare();
     renderStepResults(); updateViewLabels(); drawAll();
     if ($("#checkWhich .on").dataset.w === "clean") runCheckSoon();

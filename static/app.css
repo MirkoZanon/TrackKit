@@ -334,3 +334,9 @@ input.tiny { width: 58px; }
 h3.sub { font-size: 12.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 6px; }
 .dfind { min-width: 0; } .dfind button { white-space: normal; text-align: left; }
 .vlabel.cmp .lgd.after { background: #fff; border-color: #fff; }
+/* your own file to compare with */
+.refcard .refname { margin: 2px 0 6px; }
+.reffind { font-size: 12.5px; padding: 4px 8px; border-radius: 8px; margin: 3px 0; background: #f4f6f6; }
+.reffind.lv-ok { background: #e9f7ef; } .reffind.lv-warn { background: #fff6e6; } .reffind.lv-bad { background: #fdeeee; }
+.refdiff { margin: 6px 0 2px; color: var(--muted); }
+#refShow.on { background: var(--accent-dark); border-color: var(--accent-dark); color: #fff; }
